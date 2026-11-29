@@ -204,7 +204,15 @@ pub fn status_banner(
     text: &Text,
     theme: &FluentTheme,
 ) -> bool {
-    let mut dismissed = false;
+    status_banner_response(ui, banner, text, theme).inner
+}
+
+fn status_banner_response(
+    ui: &mut Ui,
+    banner: &BannerMessage,
+    text: &Text,
+    theme: &FluentTheme,
+) -> egui::InnerResponse<bool> {
     let (fg, bg) = tone_colors(banner.tone, theme);
 
     Frame::new()
@@ -213,7 +221,10 @@ pub fn status_banner(
         .corner_radius(theme.control_rounding())
         .inner_margin(Margin::symmetric(12, 8))
         .show(ui, |ui| {
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.set_width(ui.available_width());
+            let mut dismissed = false;
+
+            ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
                 if ui
                     .add(
                         Button::new(
@@ -229,7 +240,7 @@ pub fn status_banner(
                     dismissed = true;
                 }
 
-                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                ui.with_layout(Layout::left_to_right(Align::Min), |ui| {
                     let prefix = match banner.tone {
                         BadgeTone::Success => text.banner_prefix_success,
                         BadgeTone::Warning => text.banner_prefix_warning,
@@ -247,9 +258,9 @@ pub fn status_banner(
                     );
                 });
             });
-        });
 
-    dismissed
+            dismissed
+        })
 }
 
 /// Draws a 256-entry RGB gamma LUT curve graph.
@@ -419,5 +430,88 @@ fn tone_colors(tone: BadgeTone, theme: &FluentTheme) -> (Color32, Color32) {
         BadgeTone::Success => (theme.success, theme.success_bg),
         BadgeTone::Warning => (theme.warning, theme.warning_bg),
         BadgeTone::Danger => (theme.danger, theme.danger_bg),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{CentralPanel, Context, Panel, RawInput};
+    use gamma_keeper::i18n;
+
+    fn render_banner_in_app_layout(message: &str) -> (Rect, f32) {
+        let ctx = Context::default();
+        let theme = FluentTheme::light();
+        let text = i18n::text(Language::En);
+        let banner = BannerMessage::success(message);
+
+        let raw_input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1040.0, 700.0))),
+            ..Default::default()
+        };
+
+        let mut banner_rect = Rect::NOTHING;
+        let mut remaining_height = 0.0;
+
+        let mut output = ctx.run_ui(raw_input, |ui| {
+            Panel::top("header_bar")
+                .frame(Frame::new().inner_margin(Margin::symmetric(20, 14)))
+                .show(ui, |ui| {
+                    ui.label("Header");
+                });
+
+            CentralPanel::default()
+                .frame(Frame::new().inner_margin(Margin::same(18)))
+                .show(ui, |ui| {
+                    let resp = status_banner_response(ui, &banner, text, &theme);
+                    banner_rect = resp.response.rect;
+                    ui.add_space(12.0);
+                    remaining_height = ui.available_height();
+                });
+        });
+        output.textures_delta.clear();
+
+        (banner_rect, remaining_height)
+    }
+
+    #[test]
+    fn status_banner_has_compact_height_for_short_and_multiword_messages() {
+        let (short_rect, short_remaining) =
+            render_banner_in_app_layout("Saved profile with 2 monitor(s).");
+        assert!(
+            short_rect.height() > 16.0 && short_rect.height() < 80.0,
+            "expected compact short banner height (< 80px), got {}",
+            short_rect.height()
+        );
+        assert!(
+            short_rect.width() > 900.0,
+            "expected banner to span panel width, got {}",
+            short_rect.width()
+        );
+        assert!(
+            short_remaining > 500.0,
+            "expected main content area below banner to retain height, got {}",
+            short_remaining
+        );
+
+        let (multi_rect, multi_remaining) = render_banner_in_app_layout(
+            "Saved gamma profile for 2 monitor(s) to C:\\Users\\Example\\Documents\\GammaKeeper\\gamma-profile-20261130-032015.json without modifying other displays.",
+        );
+        assert!(
+            multi_rect.height() > 16.0 && multi_rect.height() < 80.0,
+            "expected compact multi-word banner height (< 80px), got {}",
+            multi_rect.height()
+        );
+        assert!(
+            multi_rect.height() >= short_rect.height(),
+            "expected multi-word banner ({}) to be at least as tall as short banner ({})",
+            multi_rect.height(),
+            short_rect.height()
+        );
+        assert!(
+            multi_remaining > 500.0,
+            "expected main content area below multi-word banner to retain height, got {}",
+            multi_remaining
+        );
     }
 }

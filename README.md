@@ -1,6 +1,6 @@
 # Gamma Keeper
 
-[한국어 문서 (README_KR.md)](README_KR.md) · [Release Notes (v1.0.0)](Release/Release%20v1.0.0.md)
+[한국어 문서 (README_KR.md)](README_KR.md)
 
 **Gamma Keeper** is a lightweight, standalone Windows desktop utility written in Rust for backing up and selectively restoring per-monitor 256-entry RGB gamma lookup tables (LUTs).
 
@@ -80,7 +80,7 @@ cargo run --release
 
 1. **Calibrate & Back Up:** Calibrate your displays (e.g., via Windows `dccw.exe`), open Gamma Keeper, optionally enter a note (e.g., *"Calibration before Nvidia driver reinstall"*), and click **Save Current...** to export a `.json` profile.
    - Default save folder: `%USERPROFILE%\Documents\GammaKeeper\`
-   - Default filename format: `gamma-profile-YYYYMMDD-HHMM.json`
+   - Default filename format: `gamma-profile-YYYYMMDD-HHMMSS.json`
 2. **Load Profile:** After reinstalling graphics drivers or changing monitor connections, click **Load Profile...** and select your saved `.json` file. Gamma Keeper automatically matches monitors by Hardware ID, Model Name, and Display Slot.
 3. **Inspect & Restore:** Review the overlaid RGB gamma curves, adjust per-monitor checkboxes or dropdown mappings if desired, and click **Apply to This Monitor** (single) or **Apply Gamma to Selected** (batch).
 
@@ -138,7 +138,12 @@ User preferences (selected UI language and Light/Dark theme mode) are stored in:
 ├── README.md
 ├── README_KR.md
 ├── Release/
-│   └── Release v1.0.0.md
+│   ├── Release v1.0.0.md
+│   └── Release v1.1.0.md
+├── assets/
+│   ├── gamma-keeper.ico  # Multi-resolution Fluent 2 Windows application icon
+│   └── icon_64.rgba      # Raw 64x64 RGBA8888 icon for eframe window/taskbar
+├── build.rs              # Embeds Windows PE icon resource into the executable
 └── src/
     ├── main.rs         # Win32 subsystem entry point & eframe window setup
     ├── lib.rs          # Library module exports

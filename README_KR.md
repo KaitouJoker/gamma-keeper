@@ -1,6 +1,6 @@
 # Gamma Keeper
 
-[English README (README.md)](README.md) · [릴리스 노트 (v1.0.0)](Release/Release%20v1.0.0.md)
+[English README (README.md)](README.md)
 
 **Gamma Keeper**는 Windows 환경에서 모니터별 256단계 RGB 감마 LUT(Look-Up Table)를 백업하고 선택적으로 복원할 수 있는 Rust 기반의 경량 독립형 데스크톱 유틸리티입니다.
 
@@ -81,7 +81,7 @@ cargo run --release
 
 1. **보정 및 백업:** Windows 디스플레이 색 교정(`dccw.exe`) 등으로 모니터를 보정한 뒤 Gamma Keeper를 실행합니다. 필요하면 메모(예: *"Nvidia 드라이버 재설치 전 보정값"*)를 입력하고 상단의 **현재 보정값 저장...**을 클릭해 `.json` 파일로 백업합니다.
    - 기본 저장 폴더: `%USERPROFILE%\Documents\GammaKeeper\`
-   - 기본 파일명 형식: `gamma-profile-YYYYMMDD-HHMM.json`
+   - 기본 파일명 형식: `gamma-profile-YYYYMMDD-HHMMSS.json`
 2. **프로필 불러오기:** 드라이버 재설치나 모니터 구성 변경 후 **프로필 불러오기...**로 저장한 `.json` 파일을 엽니다. 하드웨어 ID, 모델명, 디스플레이 슬롯 순으로 자동 매칭됩니다.
 3. **미리보기 및 적용:** 겹쳐 그려진 RGB 감마 곡선과 매칭 배지를 확인한 뒤, 드롭다운/체크박스를 조정하고 **이 모니터만 적용** 또는 **선택한 모니터에 감마 적용**을 클릭합니다.
 
@@ -139,7 +139,12 @@ cargo run --release
 ├── README.md
 ├── README_KR.md
 ├── Release/
-│   └── Release v1.0.0.md
+│   ├── Release v1.0.0.md
+│   └── Release v1.1.0.md
+├── assets/
+│   ├── gamma-keeper.ico  # 다중 해상도 Fluent 2 Windows 애플리케이션 아이콘
+│   └── icon_64.rgba      # eframe 창 및 작업 표시줄용 64x64 RGBA8888 아이콘
+├── build.rs              # Windows 실행 파일(.exe)에 PE 아이콘 리소스 임베딩
 └── src/
     ├── main.rs         # Windows GUI 진입점 및 eframe 창 설정
     ├── lib.rs          # 라이브러리 모듈 내보내기

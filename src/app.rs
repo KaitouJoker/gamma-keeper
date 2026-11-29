@@ -169,7 +169,7 @@ impl GammaKeeperApp {
         };
 
         let default_filename = Local::now()
-            .format("gamma-profile-%Y%m%d-%H%M.json")
+            .format("gamma-profile-%Y%m%d-%H%M%S.json")
             .to_string();
 
         let mut dialog = rfd::FileDialog::new()

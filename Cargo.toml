@@ -26,3 +26,6 @@ windows = { version = "0.62.2", features = [
     "Win32_Devices_Display",
     "Win32_UI_ColorSystem",
 ] }
+
+[build-dependencies]
+winresource = "0.1"
