@@ -1,0 +1,17 @@
+# Rust / Cargo build artifacts (keep Cargo.lock for binary reproducibility)
+/target/
+**/*.rs.bk
+
+# OS files
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# IDE / Editors
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Logs
+*.log
