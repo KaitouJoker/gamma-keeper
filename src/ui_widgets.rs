@@ -4,7 +4,7 @@ use egui::{
 };
 use gamma_keeper::i18n::Text;
 use gamma_keeper::settings::Language;
-use gamma_keeper::types::GammaRamp;
+use gamma_keeper::types::{GammaRamp, MatchKind};
 
 use crate::theme::FluentTheme;
 
@@ -79,7 +79,28 @@ pub fn subtle_panel<R>(
         .show(ui, add_contents)
 }
 
+/// Maps a monitor auto-match tier to its Fluent 2 status badge tone.
+pub fn match_kind_tone(kind: MatchKind) -> BadgeTone {
+    match kind {
+        MatchKind::EdidSerial | MatchKind::HardwareId | MatchKind::EdidFingerprint => {
+            BadgeTone::Success
+        }
+        MatchKind::ConnectorPort | MatchKind::FriendlyName => BadgeTone::Accent,
+        MatchKind::DisplaySlot => BadgeTone::Warning,
+        MatchKind::Unmatched => BadgeTone::Neutral,
+    }
+}
+
 pub fn status_badge(ui: &mut Ui, label: &str, tone: BadgeTone, theme: &FluentTheme) {
+    status_badge_response(ui, label, tone, theme);
+}
+
+pub fn status_badge_response(
+    ui: &mut Ui,
+    label: &str,
+    tone: BadgeTone,
+    theme: &FluentTheme,
+) -> Response {
     let (fg, bg) = tone_colors(tone, theme);
     Frame::new()
         .fill(bg)
@@ -87,8 +108,10 @@ pub fn status_badge(ui: &mut Ui, label: &str, tone: BadgeTone, theme: &FluentThe
         .corner_radius(CornerRadius::same(10))
         .inner_margin(Margin::symmetric(8, 2))
         .show(ui, |ui| {
-            ui.label(RichText::new(label).size(11.5).strong().color(fg));
-        });
+            // Keep short status pills on one line so `horizontal_wrapped` moves the whole pill instead of wrapping mid-badge.
+            ui.add(egui::Label::new(RichText::new(label).size(11.5).strong().color(fg)).extend());
+        })
+        .response
 }
 
 pub fn accent_button(ui: &mut Ui, label: &str, enabled: bool, theme: &FluentTheme) -> Response {
@@ -513,5 +536,19 @@ mod tests {
             "expected main content area below multi-word banner to retain height, got {}",
             multi_remaining
         );
+    }
+
+    #[test]
+    fn match_kind_tone_maps_all_tiers_cleanly() {
+        assert_eq!(match_kind_tone(MatchKind::EdidSerial), BadgeTone::Success);
+        assert_eq!(match_kind_tone(MatchKind::HardwareId), BadgeTone::Success);
+        assert_eq!(
+            match_kind_tone(MatchKind::EdidFingerprint),
+            BadgeTone::Success
+        );
+        assert_eq!(match_kind_tone(MatchKind::ConnectorPort), BadgeTone::Accent);
+        assert_eq!(match_kind_tone(MatchKind::FriendlyName), BadgeTone::Accent);
+        assert_eq!(match_kind_tone(MatchKind::DisplaySlot), BadgeTone::Warning);
+        assert_eq!(match_kind_tone(MatchKind::Unmatched), BadgeTone::Neutral);
     }
 }

@@ -10,8 +10,8 @@ use gamma_keeper::win32_gamma;
 
 use crate::theme::{apply_theme, configure_fonts, FluentTheme, ThemeMode};
 use crate::ui_widgets::{
-    accent_button, draw_gamma_curve, fluent_card, language_switcher, secondary_button, status_badge,
-    status_banner, subtle_panel, BadgeTone, BannerMessage,
+    accent_button, draw_gamma_curve, fluent_card, language_switcher, match_kind_tone,
+    secondary_button, status_badge, status_banner, subtle_panel, BadgeTone, BannerMessage,
 };
 
 pub struct GammaKeeperApp {
@@ -488,7 +488,7 @@ impl GammaKeeperApp {
         }
     }
 
-    fn render_left_pane(&mut self, ui: &mut egui::Ui) {
+    fn render_left_pane(&mut self, ui: &mut egui::Ui) -> f32 {
         let t = self.text();
         let count_text = t.monitors_connected_badge(self.live_monitors.len());
 
@@ -522,7 +522,7 @@ impl GammaKeeperApp {
 
         let mut reset_request: Option<(String, String)> = None;
 
-        ScrollArea::vertical()
+        let scroll_out = ScrollArea::vertical()
             .id_salt("live_monitors_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
@@ -564,32 +564,8 @@ impl GammaKeeperApp {
 
                         ui.add_space(3.0);
 
-                        // Technical metadata line with full hardware path tooltip
-                        ui.horizontal_wrapped(|ui| {
-                            let res_text = if monitor.resolution[0] > 0 && monitor.resolution[1] > 0
-                            {
-                                format!("{}×{}", monitor.resolution[0], monitor.resolution[1])
-                            } else {
-                                t.unknown_resolution.to_owned()
-                            };
-                            ui.label(
-                                RichText::new(format!("{}  ·  {}", monitor.gdi_device_name, res_text))
-                                    .size(12.0)
-                                    .color(self.theme.text_secondary),
-                            );
-
-                            let short_id = monitor.short_hardware_id();
-                            if !short_id.is_empty() {
-                                let hw_resp = ui.label(
-                                    RichText::new(format!("·  ID: {short_id}"))
-                                        .size(12.0)
-                                        .color(self.theme.text_secondary),
-                                );
-                                if !monitor.monitor_device_path.is_empty() {
-                                    hw_resp.on_hover_text(&monitor.monitor_device_path);
-                                }
-                            }
-                        });
+                        // Technical metadata line with connector port, EDID serial, and full hover tooltip
+                        render_monitor_metadata_line(ui, monitor, true, t, &self.theme);
 
                         ui.add_space(8.0);
 
@@ -642,7 +618,8 @@ impl GammaKeeperApp {
                         }
 
                         ui.add_space(8.0);
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                            ui.set_width(ui.available_width());
                             if secondary_button(ui, t.btn_reset_default, true, &self.theme)
                                 .clicked()
                             {
@@ -660,9 +637,11 @@ impl GammaKeeperApp {
         if let Some((gdi_name, display_name)) = reset_request {
             self.reset_single_monitor(&gdi_name, &display_name);
         }
+
+        scroll_out.content_size.y
     }
 
-    fn render_right_pane(&mut self, ui: &mut egui::Ui) {
+    fn render_right_pane(&mut self, ui: &mut egui::Ui) -> f32 {
         let t = self.text();
         let lang = self.language;
 
@@ -686,7 +665,7 @@ impl GammaKeeperApp {
 
         let Some(profile) = self.loaded_profile.clone() else {
             self.render_empty_restore_state(ui);
-            return;
+            return 0.0;
         };
 
         // Loaded profile metadata card
@@ -725,19 +704,44 @@ impl GammaKeeperApp {
             }
 
             ui.add_space(6.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new(t.saved_monitors_prefix)
-                        .size(12.0)
-                        .color(self.theme.text_secondary),
-                );
+            ui.label(
+                RichText::new(t.saved_monitors_prefix)
+                    .size(12.0)
+                    .color(self.theme.text_secondary),
+            );
+            ui.add_space(4.0);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 4.0;
                 for (idx, saved) in profile.monitors.iter().enumerate() {
-                    let label = format!(
-                        "[{idx}] {} · γ {:.2}",
-                        saved.display_label_in(lang),
-                        avg_gamma(&saved.ramp)
+                    let label = format_saved_option(idx, saved, lang, t);
+                    let chip_resp = Frame::new()
+                        .fill(self.theme.subtle_fill)
+                        .stroke(Stroke::new(1.0, self.theme.stroke))
+                        .corner_radius(egui::CornerRadius::same(8))
+                        .inner_margin(Margin::symmetric(8, 3))
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&label)
+                                        .size(11.5)
+                                        .strong()
+                                        .color(self.theme.text_secondary),
+                                )
+                                .wrap(),
+                            );
+                        })
+                        .response;
+                    let tooltip = format_monitor_tooltip(
+                        &saved.pnp_id,
+                        saved.edid_serial.as_deref(),
+                        saved.edid_hash.as_deref(),
+                        &saved.connector_label,
+                        &saved.monitor_device_path,
+                        t,
                     );
-                    status_badge(ui, &label, BadgeTone::Neutral, &self.theme);
+                    if !tooltip.is_empty() {
+                        chip_resp.on_hover_text(tooltip);
+                    }
                 }
             });
         });
@@ -749,7 +753,7 @@ impl GammaKeeperApp {
 
         // Reserve bottom space for the footer bar (~72px)
         let scroll_height = (ui.available_height() - 72.0).max(100.0);
-        ScrollArea::vertical()
+        let scroll_out = ScrollArea::vertical()
             .id_salt("mapping_rows_scroll")
             .max_height(scroll_height)
             .auto_shrink([false, false])
@@ -797,16 +801,10 @@ impl GammaKeeperApp {
                                     &self.theme,
                                 );
                             } else {
-                                let badge_tone = match mapping.match_kind {
-                                    gamma_keeper::types::MatchKind::HardwareId => BadgeTone::Success,
-                                    gamma_keeper::types::MatchKind::FriendlyName => BadgeTone::Accent,
-                                    gamma_keeper::types::MatchKind::DisplaySlot => BadgeTone::Warning,
-                                    gamma_keeper::types::MatchKind::Unmatched => BadgeTone::Neutral,
-                                };
                                 status_badge(
                                     ui,
                                     t.match_kind_badge(mapping.match_kind),
-                                    badge_tone,
+                                    match_kind_tone(mapping.match_kind),
                                     &self.theme,
                                 );
                             }
@@ -816,6 +814,8 @@ impl GammaKeeperApp {
                             }
                         });
 
+                        ui.add_space(2.0);
+                        render_monitor_metadata_line(ui, live, false, t, &self.theme);
                         ui.add_space(6.0);
 
                         // Dropdown selector
@@ -824,7 +824,7 @@ impl GammaKeeperApp {
                             Some(s_idx) => profile
                                 .monitors
                                 .get(s_idx)
-                                .map(|s| format_saved_option(s_idx, s, lang))
+                                .map(|s| format_saved_option(s_idx, s, lang, t))
                                 .unwrap_or_else(|| t.skip_option.to_owned()),
                         };
 
@@ -837,6 +837,7 @@ impl GammaKeeperApp {
                             ComboBox::from_id_salt(("profile_select", idx, &live.gdi_device_name))
                                 .selected_text(current_label)
                                 .width((ui.available_width() - 8.0).max(160.0))
+                                .truncate()
                                 .show_ui(ui, |ui| {
                                     let prev = mapping.selected_saved_index;
                                     if ui
@@ -852,7 +853,7 @@ impl GammaKeeperApp {
                                     }
 
                                     for (s_idx, saved) in profile.monitors.iter().enumerate() {
-                                        let opt_label = format_saved_option(s_idx, saved, lang);
+                                        let opt_label = format_saved_option(s_idx, saved, lang, t);
                                         if ui
                                             .selectable_label(prev == Some(s_idx), opt_label)
                                             .clicked()
@@ -901,7 +902,7 @@ impl GammaKeeperApp {
                                 }
 
                                 if let Some(saved) = selected_saved {
-                                    ui.label(
+                                    let target_resp = ui.label(
                                         RichText::new(t.target_gamma_label(&format_rgb_gamma(
                                             &saved.ramp,
                                         )))
@@ -909,6 +910,17 @@ impl GammaKeeperApp {
                                         .strong()
                                         .color(self.theme.text_primary),
                                     );
+                                    let saved_tooltip = format_monitor_tooltip(
+                                        &saved.pnp_id,
+                                        saved.edid_serial.as_deref(),
+                                        saved.edid_hash.as_deref(),
+                                        &saved.connector_label,
+                                        &saved.monitor_device_path,
+                                        t,
+                                    );
+                                    if !saved_tooltip.is_empty() {
+                                        target_resp.on_hover_text(saved_tooltip);
+                                    }
                                     if live.current_ramp.is_some() {
                                         ui.label(
                                             RichText::new(t.curve_legend_comparison)
@@ -937,7 +949,8 @@ impl GammaKeeperApp {
                         ui.add_space(8.0);
 
                         // Bottom row: per-row apply button + wrapping inline feedback
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                            ui.set_width(ui.available_width());
                             let can_apply_row = mapping.selected_saved_index.is_some();
                             if secondary_button(
                                 ui,
@@ -951,7 +964,7 @@ impl GammaKeeperApp {
                             }
 
                             if let Some(status) = &mapping.last_status {
-                                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                ui.with_layout(Layout::left_to_right(Align::Min), |ui| {
                                     match status {
                                         Ok(msg) => {
                                             ui.add(
@@ -1021,6 +1034,8 @@ impl GammaKeeperApp {
         } else if trigger_batch_apply {
             self.apply_selected_mappings();
         }
+
+        scroll_out.content_size.y
     }
 
     fn render_empty_restore_state(&mut self, ui: &mut egui::Ui) {
@@ -1110,7 +1125,7 @@ impl eframe::App for GammaKeeperApp {
                         egui::vec2(left_width, full_height),
                         Layout::top_down(Align::Min),
                         |ui| {
-                            self.render_left_pane(ui);
+                            let _ = self.render_left_pane(ui);
                         },
                     );
                     ui.add_space(gap);
@@ -1118,7 +1133,7 @@ impl eframe::App for GammaKeeperApp {
                         egui::vec2(right_width, full_height),
                         Layout::top_down(Align::Min),
                         |ui| {
-                            self.render_right_pane(ui);
+                            let _ = self.render_right_pane(ui);
                         },
                     );
                 });
@@ -1136,10 +1151,316 @@ fn format_rgb_gamma(ramp: &GammaRamp) -> String {
     format!("R γ {:.2} · G γ {:.2} · B γ {:.2}", rgb[0], rgb[1], rgb[2])
 }
 
-fn format_saved_option(index: usize, saved: &SavedMonitor, lang: Language) -> String {
-    format!(
-        "[{index}] {} · γ {:.2}",
-        saved.display_label_in(lang),
-        avg_gamma(&saved.ramp)
-    )
+fn format_saved_option(
+    index: usize,
+    saved: &SavedMonitor,
+    lang: Language,
+    t: &Text,
+) -> String {
+    let mut parts = Vec::with_capacity(4);
+    parts.push(format!("[{index}] {}", saved.display_label_in(lang)));
+
+    let connector = saved.connector_label.trim();
+    if !connector.is_empty() {
+        parts.push(connector.to_owned());
+    }
+
+    if let Some(serial) = saved
+        .edid_serial
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        parts.push(t.edid_serial_short(serial));
+    }
+
+    parts.push(format!("γ {:.2}", avg_gamma(&saved.ramp)));
+    parts.join(" · ")
+}
+
+/// Renders a concise hardware/connector metadata line with full hardware path & EDID hash tooltip.
+fn render_monitor_metadata_line(
+    ui: &mut Ui,
+    monitor: &LiveMonitor,
+    include_gdi: bool,
+    t: &Text,
+    theme: &FluentTheme,
+) {
+    let tooltip = format_monitor_tooltip(
+        &monitor.pnp_id,
+        monitor.edid_serial.as_deref(),
+        monitor.edid_hash.as_deref(),
+        &monitor.connector_label,
+        &monitor.monitor_device_path,
+        t,
+    );
+
+    let mut segments = Vec::with_capacity(5);
+    if include_gdi && !monitor.gdi_device_name.trim().is_empty() {
+        segments.push(monitor.gdi_device_name.trim().to_owned());
+    }
+
+    let res_text = if monitor.resolution[0] > 0 && monitor.resolution[1] > 0 {
+        format!("{}×{}", monitor.resolution[0], monitor.resolution[1])
+    } else {
+        t.unknown_resolution.to_owned()
+    };
+    segments.push(res_text);
+
+    let connector = monitor.connector_label.trim();
+    if !connector.is_empty() {
+        segments.push(connector.to_owned());
+    }
+
+    if let Some(serial) = monitor
+        .edid_serial
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        segments.push(t.edid_serial_short(serial));
+    }
+
+    let short_id = monitor.short_hardware_id();
+    if !short_id.is_empty() {
+        segments.push(format!("ID: {short_id}"));
+    }
+
+    ui.horizontal_wrapped(|ui| {
+        for (idx, seg) in segments.iter().enumerate() {
+            let text = if idx == 0 {
+                seg.clone()
+            } else {
+                format!("·  {seg}")
+            };
+            let resp = ui.label(RichText::new(text).size(12.0).color(theme.text_secondary));
+            if !tooltip.is_empty() {
+                resp.on_hover_text(&tooltip);
+            }
+        }
+    });
+}
+
+/// Formats localized multi-line hover details including full EDID hash and full device path.
+fn format_monitor_tooltip(
+    pnp_id: &str,
+    edid_serial: Option<&str>,
+    edid_hash: Option<&str>,
+    connector_label: &str,
+    device_path: &str,
+    t: &Text,
+) -> String {
+    let mut lines = Vec::new();
+    if !pnp_id.trim().is_empty() {
+        lines.push(format!("{}: {}", t.label_pnp_id, pnp_id.trim()));
+    }
+    if let Some(sn) = edid_serial.map(str::trim).filter(|s| !s.is_empty()) {
+        lines.push(format!("{}: {sn}", t.label_edid_serial));
+    }
+    if !connector_label.trim().is_empty() {
+        lines.push(format!(
+            "{}: {}",
+            t.label_connector_port,
+            connector_label.trim()
+        ));
+    }
+    if let Some(hash) = edid_hash.map(str::trim).filter(|s| !s.is_empty()) {
+        lines.push(format!("{}: {hash}", t.label_edid_hash));
+    }
+    if !device_path.trim().is_empty() {
+        lines.push(format!("{}: {}", t.label_hardware_path, device_path.trim()));
+    }
+    lines.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_saved_monitor(
+        gdi: &str,
+        connector: &str,
+        serial: Option<&str>,
+        hash: Option<&str>,
+        path: &str,
+    ) -> SavedMonitor {
+        SavedMonitor {
+            friendly_name: "DELL U2723QE".to_owned(),
+            monitor_device_path: path.to_owned(),
+            gdi_device_name: gdi.to_owned(),
+            pnp_id: "DEL426C".to_owned(),
+            edid_serial: serial.map(str::to_owned),
+            edid_hash: hash.map(str::to_owned),
+            connector_label: connector.to_owned(),
+            output_technology: Some(10),
+            connector_instance: Some(0),
+            desktop_origin: [0, 0],
+            resolution: [3840, 2160],
+            is_primary: true,
+            ramp: GammaRamp::identity(),
+        }
+    }
+
+    #[test]
+    fn saved_option_distinguishes_identical_models_by_connector_and_serial() {
+        let t = i18n::text(Language::En);
+        let mon_a = sample_saved_monitor(
+            r"\\.\DISPLAY1",
+            "DisplayPort #0",
+            Some("CN0ABC123"),
+            None,
+            "",
+        );
+        let mon_b = sample_saved_monitor(
+            r"\\.\DISPLAY2",
+            "HDMI #1",
+            Some("CN0XYZ789"),
+            None,
+            "",
+        );
+
+        let opt_a = format_saved_option(0, &mon_a, Language::En, t);
+        let opt_b = format_saved_option(1, &mon_b, Language::En, t);
+
+        assert!(opt_a.contains("DisplayPort #0"));
+        assert!(opt_a.contains("SN: CN0ABC123"));
+        assert!(opt_b.contains("HDMI #1"));
+        assert!(opt_b.contains("SN: CN0XYZ789"));
+        assert_ne!(opt_a, opt_b);
+    }
+
+    #[test]
+    fn saved_option_omits_empty_connector_and_serial_for_legacy_profiles() {
+        let t = i18n::text(Language::En);
+        let legacy = sample_saved_monitor(r"\\.\DISPLAY1", "", None, None, "");
+        let opt = format_saved_option(0, &legacy, Language::En, t);
+        assert_eq!(opt, r"[0] DELL U2723QE (\\.\DISPLAY1) · γ 1.00");
+    }
+
+    #[test]
+    fn monitor_tooltip_contains_full_edid_hash_and_device_path() {
+        let t = i18n::text(Language::En);
+        let full_hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let full_path = r"\\?\DISPLAY#GBT270E#5&fa7c712&13&UID4353#{e6f07b5f-ee97-4a90-b527-31008289e64e}";
+
+        let tooltip = format_monitor_tooltip(
+            "GBT270E",
+            Some("20490B002169"),
+            Some(full_hash),
+            "DisplayPort #0",
+            full_path,
+            t,
+        );
+
+        assert!(tooltip.contains("GBT270E"));
+        assert!(tooltip.contains("20490B002169"));
+        assert!(tooltip.contains("DisplayPort #0"));
+        assert!(tooltip.contains(full_hash));
+        assert!(tooltip.contains(full_path));
+    }
+
+    #[test]
+    fn monitor_cards_and_saved_chips_stay_compact_without_vertical_bloat_or_overflow() {
+        let live_monitors = vec![
+            LiveMonitor {
+                gdi_device_name: r"\\.\DISPLAY1".to_owned(),
+                friendly_name: "AORUS FI27Q-X".to_owned(),
+                monitor_device_path: r"\\?\DISPLAY#GBT270E#5&fa7c712&13&UID4353#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}".to_owned(),
+                pnp_id: "GBT270E".to_owned(),
+                edid_serial: Some("20490B002169".to_owned()),
+                edid_hash: Some("d7fd492e".repeat(8)),
+                connector_label: "DisplayPort #0".to_owned(),
+                output_technology: Some(10),
+                connector_instance: Some(0),
+                desktop_origin: [0, 0],
+                resolution: [2560, 1440],
+                is_primary: true,
+                hdr_enabled: false,
+                current_ramp: Some(GammaRamp::identity()),
+                read_error: None,
+            },
+            LiveMonitor {
+                gdi_device_name: r"\\.\DISPLAY2".to_owned(),
+                friendly_name: "M2352D".to_owned(),
+                monitor_device_path: r"\\?\DISPLAY#GSM58DE#5&fa7c712&13&UID4352#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}".to_owned(),
+                pnp_id: "GSM58DE".to_owned(),
+                edid_serial: None,
+                edid_hash: Some("9c63b853".repeat(8)),
+                connector_label: "HDMI #0".to_owned(),
+                output_technology: Some(5),
+                connector_instance: Some(0),
+                desktop_origin: [2560, 360],
+                resolution: [1920, 1080],
+                is_primary: false,
+                hdr_enabled: false,
+                current_ramp: Some(GammaRamp::identity()),
+                read_error: None,
+            },
+        ];
+        let profile = profile_io::build_profile_in(&live_monitors, String::new(), Language::Ko)
+            .expect("build profile");
+        let mappings = profile_io::auto_match_monitors(&live_monitors, &profile.monitors);
+        let manual_selected = mappings.iter().map(|m| m.enabled).collect();
+
+        let mut app = GammaKeeperApp {
+            theme: FluentTheme::from_mode(ThemeMode::Dark),
+            settings: AppSettings::default(),
+            language: Language::Ko,
+            live_monitors,
+            profile_note_input: String::new(),
+            loaded_profile: Some(profile),
+            loaded_profile_path: Some(PathBuf::from("gamma-profile-20261130-182439.json")),
+            mappings,
+            manual_selected,
+            banner: Some(BannerMessage::success("ok")),
+        };
+
+        let ctx = Context::default();
+        let raw_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(860.0, 680.0),
+            )),
+            ..Default::default()
+        };
+
+        let mut left_content_h = 0.0_f32;
+        let mut right_content_h = 0.0_f32;
+        let mut right_summary_max_x = 0.0_f32;
+        let mut right_panel_right = 0.0_f32;
+
+        let mut output = ctx.run_ui(raw_input, |ui| {
+            ui.set_min_size(egui::vec2(860.0, 680.0));
+            ui.allocate_ui_with_layout(
+                egui::vec2(380.0, 620.0),
+                Layout::top_down(Align::Min),
+                |ui| {
+                    left_content_h = app.render_left_pane(ui);
+                },
+            );
+            ui.allocate_ui_with_layout(
+                egui::vec2(430.0, 620.0),
+                Layout::top_down(Align::Min),
+                |ui| {
+                    right_panel_right = ui.max_rect().right();
+                    right_content_h = app.render_right_pane(ui);
+                    right_summary_max_x = ui.min_rect().right();
+                },
+            );
+        });
+        output.textures_delta.clear();
+
+        assert!(
+            left_content_h < 540.0,
+            "left scroll content bloated across 2 cards: {left_content_h}"
+        );
+        assert!(
+            right_content_h < 620.0,
+            "right scroll content bloated across 2 cards: {right_content_h}"
+        );
+        assert!(
+            right_summary_max_x <= right_panel_right + 2.0,
+            "right pane overflowed: max_x={right_summary_max_x} > panel_right={right_panel_right}"
+        );
+    }
 }

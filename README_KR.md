@@ -14,13 +14,17 @@ GPU 드라이버 클린 재설치, Windows 업데이트, 또는 모니터 연결
   - 활성화된 각 디스플레이의 256단계 16비트 RGB 채널별(`R` / `G` / `B`) Windows GDI 감마 LUT를 읽고 적용합니다.
   - `SetDeviceGammaRamp` 호출 직후 **다시 읽기(Read-back) 검증**을 수행하여, OS·HDR·야간 모드·드라이버가 변경을 조용히 무시하는 경우를 정확히 감지해 오류로 안내합니다.
   - 모니터별로 한 번에 선형 기본값(`GammaRamp::identity()`, 감마 1.0)으로 되돌리는 **기본값(1.0) 복원** 기능을 제공합니다.
-- **영구 하드웨어 ID 기반 자동 매칭 (`QueryDisplayConfig`)**
-  - Win32 `QueryDisplayConfig`(`QDC_ONLY_ACTIVE_PATHS`), `DisplayConfigGetDeviceInfo`, `EnumDisplayMonitors`, `EnumDisplayDevicesW`(`EDD_GET_DEVICE_INTERFACE_NAME`)를 통해 EDID 모델명, 영구 장치 인터페이스 경로(`\\?\DISPLAY#...`), GDI 슬롯(`\\.\DISPLAY1` 등), 해상도, 주 모니터 여부, HDR 활성화 상태를 조회합니다.
-  - 프로필 파일을 불러올 때 현재 연결된 모니터와 저장된 모니터를 다음 우선순위로 자동 매칭합니다:
-    1. **하드웨어 ID 일치** (`monitor_device_path`, 대소문자 무시)
-    2. **모델명 일치** (EDID `friendly_name`)
-    3. **디스플레이 슬롯 일치** (`gdi_device_name`, 예: `\\.\DISPLAY1`)
-  - 3단계 고유 할당 알고리즘으로 디스플레이 번호가 바뀌더라도 상위 우선순위 매칭이 유지되며, 드롭다운으로 원하는 저장 프로필을 수동 지정할 수도 있습니다.
+- **다계층 EDID·GPU 포트 기반 하드웨어 매칭 (`QueryDisplayConfig` + 레지스트리 EDID)**
+  - Win32 `QueryDisplayConfig`(`QDC_ONLY_ACTIVE_PATHS`), `DisplayConfigGetDeviceInfo`, `EnumDisplayMonitors`, `EnumDisplayDevicesW`(`EDD_GET_DEVICE_INTERFACE_NAME`) 및 `Win32_System_Registry`(`HKLM\SYSTEM\CurrentControlSet\Enum\DISPLAY\<PnP>\<Inst>\Device Parameters\EDID`)를 통해 모니터 고유 하드웨어 식별 정보, GPU 연결 포트(`DisplayPort #0`, `HDMI #0` 등), PnP 하드웨어 ID(`pnp_id`), EDID 모델명, 장치 인터페이스 경로(`\\?\DISPLAY#...`), GDI 슬롯(`\\.\DISPLAY1`), 데스크톱 좌표(`desktop_origin`), 해상도, 주 모니터 여부, HDR 활성화 상태를 조회합니다.
+  - 원본 VESA EDID 바이트를 파싱(`parse_edid_identity`)하여 불변의 **EDID 시리얼**을 추출하고(`0xFF` ASCII 시리얼 디스크립터를 숫자 시리얼 `edid[12..16]`보다 우선하며 `0x00000000`, `0x01010101`, `0xFFFFFFFF` 같은 더미 값 제외), 원본 EDID 바이트에 대한 64자 SHA-256 **EDID 지문 해시**(`edid_hash`)를 계산합니다.
+  - Nvidia/GPU 드라이버 재설치로 `monitor_device_path` 인스턴스 UID가 재발급되거나 디스플레이 번호(`\\.\DISPLAY*`)가 바뀌더라도 상위 우선순위가 하위 규칙에 밀리지 않도록 **6단계 고유 할당 알고리즘**으로 자동 매칭합니다:
+    1. **EDID 시리얼 일치** (`edid_serial` + `pnp_id` — 동일 모델 모니터 2대 이상도 드라이버 재설치나 포트 교체 후 정확히 구분)
+    2. **하드웨어 ID 일치** (`monitor_device_path`, 대소문자 무시)
+    3. **EDID 지문 일치** (남은 후보 중 1:1로 유일한 SHA-256 `edid_hash`에 한해 매칭, 동일 EDID 중복 시 오매칭 방지)
+    4. **GPU 포트 일치** (동일 `pnp_id`/모델명 + 유일한 `(output_technology, connector_instance)` — 시리얼이 없거나 더미인 동일 모델 모니터를 GPU 포트로 구분)
+    5. **모델명 일치** (EDID `friendly_name`, 동일 모델 경합 시 `desktop_origin`, 해상도, 주 모니터 여부로 우선 순위 결정)
+    6. **디스플레이 슬롯 일치** (`gdi_device_name`, 예: `\\.\DISPLAY1`)
+  - 모니터 카드와 복원 드롭다운에 EDID 시리얼(`SN: ...`) 및 GPU 포트 배지를 직접 표시하고(호버 툴팁에 PnP ID, EDID 지문, 전체 장치 경로 제공), 필요 시 수동 선택도 가능합니다.
 - **휴대용 JSON 프로필 및 모니터별 선택 적용**
   - 읽기 가능한 모든 모니터의 감마 데이터를 메타데이터(생성 시각, 선택 메모)와 함께 하나의 JSON 파일(`format_version: 1`)로 저장합니다.
   - 체크박스를 통한 일괄 적용 또는 카드별 개별 적용을 지원하며, 다른 모니터의 보정 프로필을 교차 선택해 적용하는 것도 가능합니다.
@@ -37,7 +41,7 @@ GPU 드라이버 클린 재설치, Windows 업데이트, 또는 모니터 연결
 
 - **언어:** Rust (Edition 2024)
 - **GUI:** `eframe` / `egui` `0.37.0` (`wgpu` 백엔드)
-- **Win32 API:** `windows` `0.62.2` (`Win32_Foundation`, `Win32_Graphics_Gdi`, `Win32_Devices_Display`, `Win32_UI_ColorSystem`, `Win32_Globalization`)
+- **Win32 API:** `windows` `0.62.2` (`Win32_Foundation`, `Win32_Graphics_Gdi`, `Win32_Devices_Display`, `Win32_System_Registry`, `Win32_UI_ColorSystem`, `Win32_Globalization`)
 - **파일 대화상자 및 경로:** `rfd` `0.18.0`, `directories` `6.0.0`
 - **직렬화 및 시간:** `serde`, `serde_json`, `chrono`
 
@@ -82,25 +86,32 @@ cargo run --release
 1. **보정 및 백업:** Windows 디스플레이 색 교정(`dccw.exe`) 등으로 모니터를 보정한 뒤 Gamma Keeper를 실행합니다. 필요하면 메모(예: *"Nvidia 드라이버 재설치 전 보정값"*)를 입력하고 상단의 **현재 보정값 저장...**을 클릭해 `.json` 파일로 백업합니다.
    - 기본 저장 폴더: `%USERPROFILE%\Documents\GammaKeeper\`
    - 기본 파일명 형식: `gamma-profile-YYYYMMDD-HHMMSS.json`
-2. **프로필 불러오기:** 드라이버 재설치나 모니터 구성 변경 후 **프로필 불러오기...**로 저장한 `.json` 파일을 엽니다. 하드웨어 ID, 모델명, 디스플레이 슬롯 순으로 자동 매칭됩니다.
+2. **프로필 불러오기:** 드라이버 재설치나 모니터 구성 변경 후 **프로필 불러오기...**로 저장한 `.json` 파일을 엽니다. EDID 시리얼, 하드웨어 ID, EDID 지문, GPU 포트, 모델명, 디스플레이 슬롯의 6단계 우선순위로 자동 매칭됩니다.
 3. **미리보기 및 적용:** 겹쳐 그려진 RGB 감마 곡선과 매칭 배지를 확인한 뒤, 드롭다운/체크박스를 조정하고 **이 모니터만 적용** 또는 **선택한 모니터에 감마 적용**을 클릭합니다.
 
 ---
 
 ## 프로필 JSON 형식 및 앱 설정 경로
 
-저장되는 프로필 JSON은 `format_version: 1` 스키마를 따릅니다:
+저장되는 프로필 JSON은 `format_version: 1` 스키마를 따릅니다 (`v1.2.0`에 추가된 EDID·GPU 포트 식별 필드는 `#[serde(default)]` 선택 필드로 처리되어 `v1.0.0` / `v1.1.0`에서 저장한 기존 JSON 파일과 100% 하위 호환됩니다):
 
 ```json
 {
   "format_version": 1,
-  "created_at": "2026-11-30T02:55:00+09:00",
+  "created_at": "2026-11-30T18:15:00+09:00",
   "note": "Nvidia 드라이버 재설치 전 보정값",
   "monitors": [
     {
-      "friendly_name": "LG ULTRAGEAR",
-      "monitor_device_path": "\\\\?\\DISPLAY#GSM5B9F#...",
+      "friendly_name": "AORUS FI27Q-X",
+      "monitor_device_path": "\\\\?\\DISPLAY#GBT270E#...",
       "gdi_device_name": "\\\\.\\DISPLAY1",
+      "pnp_id": "GBT270E",
+      "edid_serial": "20490B002169",
+      "edid_hash": "a3f1c8...64자-sha256-hex...",
+      "connector_label": "DisplayPort #0",
+      "output_technology": 10,
+      "connector_instance": 0,
+      "desktop_origin": [0, 0],
       "resolution": [2560, 1440],
       "is_primary": true,
       "ramp": {
@@ -140,7 +151,8 @@ cargo run --release
 ├── README_KR.md
 ├── Release/
 │   ├── Release v1.0.0.md
-│   └── Release v1.1.0.md
+│   ├── Release v1.1.0.md
+│   └── Release v1.2.0.md
 ├── assets/
 │   ├── gamma-keeper.ico  # 다중 해상도 Fluent 2 Windows 애플리케이션 아이콘
 │   └── icon_64.rgba      # eframe 창 및 작업 표시줄용 64x64 RGBA8888 아이콘
@@ -153,9 +165,9 @@ cargo run --release
     ├── theme.rs        # Fluent 2 라이트/다크 색상 및 Windows 폰트 로드
     ├── settings.rs     # Windows UI 언어 감지 및 settings.json 저장/로드
     ├── i18n.rs         # 한국어 / 영어 다국어 문자열 테이블
-    ├── types.rs        # GammaRamp, LiveMonitor, SavedMonitor, GammaProfile 정의
-    ├── win32_gamma.rs  # DisplayConfig/GDI 열거, 감마 읽기/적용 및 검증
-    └── profile_io.rs   # JSON 프로필 검증, 파일 I/O 및 3단계 모니터 자동 매칭
+    ├── types.rs        # GammaRamp, LiveMonitor, SavedMonitor, GammaProfile 및 EDID 파싱
+    ├── win32_gamma.rs  # DisplayConfig/GDI/레지스트리 EDID 열거, 감마 읽기/적용 및 검증
+    └── profile_io.rs   # JSON 프로필 검증, 파일 I/O 및 6단계 모니터 자동 매칭
 ```
 
 ---

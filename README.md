@@ -14,13 +14,17 @@ It is designed for workflows where Windows Display Color Calibration (`dccw.exe`
   - Reads and writes 256-entry 16-bit per-channel (`R` / `G` / `B`) Windows GDI gamma LUTs for each active display.
   - Performs immediate **read-back verification** after `SetDeviceGammaRamp` to detect silent OS, HDR, Night Light, or driver rejections instead of reporting false success.
   - Includes a one-click **Reset to Default (1.0)** action per monitor (`GammaRamp::identity()`).
-- **Persistent Hardware ID Matching (`QueryDisplayConfig`)**
-  - Uses Win32 `QueryDisplayConfig` (`QDC_ONLY_ACTIVE_PATHS`), `DisplayConfigGetDeviceInfo`, `EnumDisplayMonitors`, and `EnumDisplayDevicesW` (`EDD_GET_DEVICE_INTERFACE_NAME`) to gather each monitor's EDID friendly name, persistent hardware interface path (`\\?\DISPLAY#...`), GDI slot (`\\.\DISPLAY1`, etc.), resolution, primary status, and HDR state.
-  - Automatically matches live monitors against saved profiles in priority order:
-    1. **Hardware ID** (`monitor_device_path`, case-insensitive)
-    2. **Model Name** (`friendly_name` from EDID)
-    3. **Display Slot** (`gdi_device_name`, e.g., `\\.\DISPLAY1`)
-  - Uses a 3-pass unique assignment so higher-priority matches are preserved even when display numbers shift, while still allowing manual dropdown overrides.
+- **Multi-Tier EDID & GPU Connector Hardware Matching (`QueryDisplayConfig` + Registry EDID)**
+  - Uses Win32 `QueryDisplayConfig` (`QDC_ONLY_ACTIVE_PATHS`), `DisplayConfigGetDeviceInfo`, `EnumDisplayMonitors`, `EnumDisplayDevicesW` (`EDD_GET_DEVICE_INTERFACE_NAME`), and `Win32_System_Registry` (`HKLM\SYSTEM\CurrentControlSet\Enum\DISPLAY\<PnP>\<Inst>\Device Parameters\EDID`) to gather each monitor's invariant hardware identity, GPU connector port (`DisplayPort #0`, `HDMI #0`, etc.), PnP Hardware ID (`pnp_id`), EDID friendly name, persistent device interface path (`\\?\DISPLAY#...`), GDI slot (`\\.\DISPLAY1`), desktop coordinates (`desktop_origin`), resolution, primary status, and HDR state.
+  - Parses raw VESA EDID bytes (`parse_edid_identity`) to extract the monitor's invariant **EDID Serial**—preferring VESA `0xFF` ASCII serial descriptors over numeric `edid[12..16]` and rejecting dummy placeholders (`0x00000000`, `0x01010101`, `0xFFFFFFFF`)—alongside a deterministic 64-character SHA-256 **EDID Hash** fingerprint (`edid_hash`).
+  - Automatically matches live monitors against saved profiles using a 6-pass unique assignment algorithm so higher-priority matches are never stolen by lower-priority rules, even when Nvidia/GPU driver reinstalls regenerate `monitor_device_path` instance UIDs or shift GDI display numbers:
+    1. **EDID Serial** (`edid_serial` + `pnp_id` when present — uniquely distinguishes identical-model monitors across driver reinstalls and port swaps)
+    2. **Hardware ID** (`monitor_device_path`, case-insensitive)
+    3. **EDID Fingerprint** (1:1 unambiguous SHA-256 `edid_hash` among remaining candidates, skipping duplicate EDIDs)
+    4. **GPU Connector Port** (same `pnp_id` / `friendly_name` + unique `(output_technology, connector_instance)` — distinguishes identical-EDID units with missing/dummy serials on different GPU ports)
+    5. **Model Name** (EDID `friendly_name`, breaking ties among identical models by `desktop_origin`, `resolution`, and `is_primary`)
+    6. **Display Slot** (`gdi_device_name`, e.g., `\\.\DISPLAY1`)
+  - Displays EDID serial (`SN: ...`) and GPU connector port badges directly in monitor cards and restore dropdowns (with full PnP ID, EDID hash, and device path in hover tooltips) so even identical monitors can be identified at a glance.
 - **Portable JSON Profiles & Selective Per-Monitor Restore**
   - Saves all readable monitors into a single human-readable JSON file (`format_version: 1`) with an RFC 3339 timestamp and optional user note.
   - Restores either all checked monitors in batch or an individual monitor on demand—even remapping a saved profile onto a different connected monitor.
@@ -36,7 +40,7 @@ It is designed for workflows where Windows Display Color Calibration (`dccw.exe`
 
 - **Language:** Rust (Edition 2024)
 - **GUI:** `eframe` / `egui` `0.37.0` (`wgpu` renderer)
-- **Win32 APIs:** `windows` `0.62.2` (`Win32_Foundation`, `Win32_Graphics_Gdi`, `Win32_Devices_Display`, `Win32_UI_ColorSystem`, `Win32_Globalization`)
+- **Win32 APIs:** `windows` `0.62.2` (`Win32_Foundation`, `Win32_Graphics_Gdi`, `Win32_Devices_Display`, `Win32_System_Registry`, `Win32_UI_ColorSystem`, `Win32_Globalization`)
 - **File Dialogs & Config:** `rfd` `0.18.0`, `directories` `6.0.0`
 - **Serialization & Time:** `serde`, `serde_json`, `chrono`
 
@@ -81,25 +85,32 @@ cargo run --release
 1. **Calibrate & Back Up:** Calibrate your displays (e.g., via Windows `dccw.exe`), open Gamma Keeper, optionally enter a note (e.g., *"Calibration before Nvidia driver reinstall"*), and click **Save Current...** to export a `.json` profile.
    - Default save folder: `%USERPROFILE%\Documents\GammaKeeper\`
    - Default filename format: `gamma-profile-YYYYMMDD-HHMMSS.json`
-2. **Load Profile:** After reinstalling graphics drivers or changing monitor connections, click **Load Profile...** and select your saved `.json` file. Gamma Keeper automatically matches monitors by Hardware ID, Model Name, and Display Slot.
+2. **Load Profile:** After reinstalling graphics drivers or changing monitor connections, click **Load Profile...** and select your saved `.json` file. Gamma Keeper automatically matches monitors across 6 priority tiers: EDID Serial, Hardware ID, EDID Fingerprint, GPU Connector Port, Model Name, and Display Slot.
 3. **Inspect & Restore:** Review the overlaid RGB gamma curves, adjust per-monitor checkboxes or dropdown mappings if desired, and click **Apply to This Monitor** (single) or **Apply Gamma to Selected** (batch).
 
 ---
 
 ## Profile JSON Format & App Settings
 
-Saved profiles use schema `format_version: 1`:
+Saved profiles use schema `format_version: 1` (the hardware identity and connector metadata fields added in `v1.2.0` use `#[serde(default)]`, preserving full backward compatibility with profiles saved in `v1.0.0` and `v1.1.0`):
 
 ```json
 {
   "format_version": 1,
-  "created_at": "2026-11-30T02:55:00+09:00",
+  "created_at": "2026-11-30T18:15:00+09:00",
   "note": "Before NVIDIA driver reinstall",
   "monitors": [
     {
-      "friendly_name": "LG ULTRAGEAR",
-      "monitor_device_path": "\\\\?\\DISPLAY#GSM5B9F#...",
+      "friendly_name": "AORUS FI27Q-X",
+      "monitor_device_path": "\\\\?\\DISPLAY#GBT270E#...",
       "gdi_device_name": "\\\\.\\DISPLAY1",
+      "pnp_id": "GBT270E",
+      "edid_serial": "20490B002169",
+      "edid_hash": "a3f1c8...64-char-sha256-hex...",
+      "connector_label": "DisplayPort #0",
+      "output_technology": 10,
+      "connector_instance": 0,
+      "desktop_origin": [0, 0],
       "resolution": [2560, 1440],
       "is_primary": true,
       "ramp": {
@@ -139,7 +150,8 @@ User preferences (selected UI language and Light/Dark theme mode) are stored in:
 ├── README_KR.md
 ├── Release/
 │   ├── Release v1.0.0.md
-│   └── Release v1.1.0.md
+│   ├── Release v1.1.0.md
+│   └── Release v1.2.0.md
 ├── assets/
 │   ├── gamma-keeper.ico  # Multi-resolution Fluent 2 Windows application icon
 │   └── icon_64.rgba      # Raw 64x64 RGBA8888 icon for eframe window/taskbar
@@ -152,9 +164,9 @@ User preferences (selected UI language and Light/Dark theme mode) are stored in:
     ├── theme.rs        # Fluent 2 Light/Dark palettes & Windows font loading
     ├── settings.rs     # Windows UI language detection & JSON settings persistence
     ├── i18n.rs         # Korean / English localization strings
-    ├── types.rs        # GammaRamp, LiveMonitor, SavedMonitor, GammaProfile types
-    ├── win32_gamma.rs  # DisplayConfig/GDI enumeration, gamma read/write & verification
-    └── profile_io.rs   # JSON profile validation, file I/O & 3-pass monitor matching
+    ├── types.rs        # GammaRamp, LiveMonitor, SavedMonitor, GammaProfile & EDID parsing
+    ├── win32_gamma.rs  # DisplayConfig/GDI/Registry EDID enumeration, gamma read/write & verify
+    └── profile_io.rs   # JSON profile validation, file I/O & 6-pass monitor matching
 ```
 
 ---

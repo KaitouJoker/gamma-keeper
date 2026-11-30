@@ -4,21 +4,38 @@ use std::mem::{size_of, zeroed};
 use windows::Win32::Devices::Display::{
     DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO, DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
     DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME, DISPLAYCONFIG_DEVICE_INFO_HEADER,
-    DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO, DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO,
-    DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_TARGET_DEVICE_NAME, DisplayConfigGetDeviceInfo,
-    GetDisplayConfigBufferSizes, QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig,
+    DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO, DISPLAYCONFIG_MODE_INFO,
+    DISPLAYCONFIG_OUTPUT_TECHNOLOGY_COMPONENT_VIDEO,
+    DISPLAYCONFIG_OUTPUT_TECHNOLOGY_COMPOSITE_VIDEO,
+    DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED,
+    DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EXTERNAL,
+    DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_USB_TUNNEL, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DVI,
+    DISPLAYCONFIG_OUTPUT_TECHNOLOGY_D_JPN, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HD15,
+    DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HDMI, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL,
+    DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_WIRED, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL,
+    DISPLAYCONFIG_OUTPUT_TECHNOLOGY_LVDS, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_MIRACAST,
+    DISPLAYCONFIG_OUTPUT_TECHNOLOGY_OTHER, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_SDI,
+    DISPLAYCONFIG_OUTPUT_TECHNOLOGY_SDTVDONGLE, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_SVIDEO,
+    DISPLAYCONFIG_OUTPUT_TECHNOLOGY_UDI_EMBEDDED, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_UDI_EXTERNAL,
+    DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_TARGET_DEVICE_NAME,
+    DISPLAYCONFIG_VIDEO_OUTPUT_TECHNOLOGY, DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes,
+    QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig,
 };
 use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, LPARAM, RECT};
 use windows::Win32::Graphics::Gdi::{
     CreateDCW, DISPLAY_DEVICEW, DeleteDC, EnumDisplayDevicesW,
     EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW,
 };
+use windows::Win32::System::Registry::{
+    HKEY, HKEY_LOCAL_MACHINE, KEY_READ, REG_BINARY, REG_VALUE_TYPE, RegCloseKey, RegOpenKeyExW,
+    RegQueryValueExW,
+};
 use windows::Win32::UI::ColorSystem::{GetDeviceGammaRamp, SetDeviceGammaRamp};
 use windows::core::{BOOL, PCWSTR, w};
 
 use crate::i18n;
 use crate::settings::{Language, detect_windows_language};
-use crate::types::{GammaRamp, LiveMonitor};
+use crate::types::{GammaRamp, LiveMonitor, parse_edid_identity, parse_pnp_id_from_path};
 
 const MONITORINFOF_PRIMARY_FLAG: u32 = 1;
 const EDD_GET_DEVICE_INTERFACE_NAME: u32 = 0x1;
@@ -57,16 +74,33 @@ impl Drop for DisplayDc {
     }
 }
 
+/// RAII wrapper for a Win32 Registry key (`RegOpenKeyExW` / `RegCloseKey`).
+struct RegKeyGuard(HKEY);
+
+impl Drop for RegKeyGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = RegCloseKey(self.0);
+            }
+        }
+    }
+}
+
 #[derive(Debug, Default, Clone)]
 struct DisplayConfigMeta {
     friendly_name: String,
     monitor_device_path: String,
+    connector_label: String,
+    output_technology: Option<u32>,
+    connector_instance: Option<u32>,
     hdr_enabled: bool,
 }
 
 #[derive(Debug, Clone)]
 struct GdiMonitorEntry {
     gdi_device_name: String,
+    desktop_origin: [i32; 2],
     resolution: [u32; 2],
     is_primary: bool,
 }
@@ -78,6 +112,129 @@ fn to_wide_null(s: &str) -> Vec<u16> {
 fn from_wide_slice(slice: &[u16]) -> String {
     let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
     String::from_utf16_lossy(&slice[..end])
+}
+
+fn format_connector_label(
+    tech: DISPLAYCONFIG_VIDEO_OUTPUT_TECHNOLOGY,
+    connector_instance: Option<u32>,
+) -> String {
+    let base = match tech {
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EXTERNAL => "DisplayPort",
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED => "eDP",
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_USB_TUNNEL => "USB-C DP",
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HDMI => "HDMI",
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DVI => "DVI",
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HD15 => "VGA",
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL => "Internal",
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_LVDS => "LVDS",
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_UDI_EXTERNAL => "UDI",
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_UDI_EMBEDDED => "UDI (Internal)",
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_MIRACAST => "Miracast",
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_WIRED => "Indirect Wired",
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL => "Virtual",
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_SDI => "SDI",
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_COMPONENT_VIDEO => "Component",
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_COMPOSITE_VIDEO => "Composite",
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_SVIDEO => "S-Video",
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_SDTVDONGLE => "SDTV",
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_D_JPN => "D-Terminal",
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_OTHER => return match connector_instance {
+            Some(inst) => format!("Other #{inst}"),
+            None => String::new(),
+        },
+        _ => "Display",
+    };
+
+    match connector_instance {
+        Some(inst) => format!("{base} #{inst}"),
+        None => base.to_string(),
+    }
+}
+
+/// Parses `\\?\DISPLAY#<PnP>#<Instance>#{guid}` into `(<PnP>, <Instance>)`.
+fn parse_display_interface_segments(monitor_device_path: &str) -> Option<(&str, &str)> {
+    let trimmed = monitor_device_path.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let cleaned = trimmed
+        .strip_prefix(r"\\?\")
+        .or_else(|| trimmed.strip_prefix(r"\\.\"))
+        .unwrap_or(trimmed);
+
+    let mut parts = cleaned.split('#');
+    let prefix = parts.next()?;
+    let pnp = parts.next()?.trim();
+    let inst = parts.next()?.trim();
+    if !prefix.eq_ignore_ascii_case("DISPLAY") || pnp.is_empty() || inst.is_empty() {
+        return None;
+    }
+    if [pnp, inst]
+        .iter()
+        .any(|seg| seg.contains('\\') || seg.contains('/') || seg.contains(".."))
+    {
+        return None;
+    }
+    Some((pnp, inst))
+}
+
+/// Reads the raw EDID binary blob from
+/// `HKLM\SYSTEM\CurrentControlSet\Enum\DISPLAY\<PnP>\<Inst>\Device Parameters\EDID`.
+fn read_edid_from_registry(monitor_device_path: &str) -> Option<Vec<u8>> {
+    let (pnp, inst) = parse_display_interface_segments(monitor_device_path)?;
+    let subkey = format!(r"SYSTEM\CurrentControlSet\Enum\DISPLAY\{pnp}\{inst}\Device Parameters");
+    let wide_subkey = to_wide_null(&subkey);
+
+    let mut hkey = HKEY::default();
+    let open_err = unsafe {
+        RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            PCWSTR(wide_subkey.as_ptr()),
+            None,
+            KEY_READ,
+            &mut hkey,
+        )
+    };
+    if open_err != ERROR_SUCCESS || hkey.is_invalid() {
+        return None;
+    }
+    let guard = RegKeyGuard(hkey);
+
+    let mut value_type = REG_VALUE_TYPE::default();
+    let mut byte_len = 0u32;
+    let size_err = unsafe {
+        RegQueryValueExW(
+            guard.0,
+            w!("EDID"),
+            None,
+            Some(&mut value_type),
+            None,
+            Some(&mut byte_len),
+        )
+    };
+    if size_err != ERROR_SUCCESS
+        || value_type != REG_BINARY
+        || !(128..=4096).contains(&byte_len)
+    {
+        return None;
+    }
+
+    let mut buf = vec![0u8; byte_len as usize];
+    let read_err = unsafe {
+        RegQueryValueExW(
+            guard.0,
+            w!("EDID"),
+            None,
+            Some(&mut value_type),
+            Some(buf.as_mut_ptr()),
+            Some(&mut byte_len),
+        )
+    };
+    if read_err != ERROR_SUCCESS || value_type != REG_BINARY {
+        return None;
+    }
+    buf.truncate(byte_len as usize);
+    Some(buf)
 }
 
 /// Queries active DisplayConfig paths for EDID friendly names, persistent device paths, and HDR status.
@@ -171,6 +328,18 @@ fn query_display_config_meta() -> HashMap<String, DisplayConfigMeta> {
         } else {
             String::new()
         };
+        let output_tech = if tgt_ok {
+            target_name.outputTechnology
+        } else {
+            path.targetInfo.outputTechnology
+        };
+        let connector_instance = if tgt_ok {
+            Some(target_name.connectorInstance)
+        } else {
+            None
+        };
+        let connector_label = format_connector_label(output_tech, connector_instance);
+        let output_technology = Some(output_tech.0 as u32);
 
         let mut adv_color = DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO {
             header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
@@ -192,6 +361,9 @@ fn query_display_config_meta() -> HashMap<String, DisplayConfigMeta> {
         map.entry(key).or_insert(DisplayConfigMeta {
             friendly_name,
             monitor_device_path,
+            connector_label,
+            output_technology,
+            connector_instance,
             hdr_enabled,
         });
     }
@@ -218,6 +390,7 @@ unsafe extern "system" fn enum_monitor_proc(
 
         entries.push(GdiMonitorEntry {
             gdi_device_name,
+            desktop_origin: [rc.left, rc.top],
             resolution: [width, height],
             is_primary,
         });
@@ -310,6 +483,24 @@ pub fn enumerate_monitors_in(lang: Language) -> Vec<LiveMonitor> {
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or(fallback_path);
 
+            let edid_identity = read_edid_from_registry(&monitor_device_path)
+                .map(|bytes| parse_edid_identity(&bytes));
+            let mut pnp_id = parse_pnp_id_from_path(&monitor_device_path);
+            if pnp_id.is_empty()
+                && let Some(ref id) = edid_identity
+                && let Some(ref edid_pnp) = id.pnp_id
+            {
+                pnp_id = edid_pnp.clone();
+            }
+            let edid_serial = edid_identity.as_ref().and_then(|id| id.serial.clone());
+            let edid_hash = edid_identity
+                .as_ref()
+                .filter(|id| !id.hash.is_empty())
+                .map(|id| id.hash.clone());
+
+            let connector_label = meta.map(|m| m.connector_label.clone()).unwrap_or_default();
+            let output_technology = meta.and_then(|m| m.output_technology);
+            let connector_instance = meta.and_then(|m| m.connector_instance);
             let hdr_enabled = meta.map(|m| m.hdr_enabled).unwrap_or(false);
 
             let (current_ramp, read_error) = match read_monitor_gamma_in(&entry.gdi_device_name, lang) {
@@ -321,6 +512,13 @@ pub fn enumerate_monitors_in(lang: Language) -> Vec<LiveMonitor> {
                 gdi_device_name: entry.gdi_device_name,
                 friendly_name,
                 monitor_device_path,
+                pnp_id,
+                edid_serial,
+                edid_hash,
+                connector_label,
+                output_technology,
+                connector_instance,
+                desktop_origin: entry.desktop_origin,
                 resolution: entry.resolution,
                 is_primary: entry.is_primary,
                 hdr_enabled,
@@ -441,8 +639,15 @@ mod tests {
         println!("Detected {} monitor(s):", monitors.len());
         for mon in &monitors {
             println!(
-                "  {} | path={} | res={}x{} | primary={} | hdr={} | gamma={:?} | max_dev={:?} | err={:?}",
+                "  {} | pnp={} | sn={:?} | hash={:?} | conn={} (tech={:?}, inst={:?}) | origin={:?} | path={} | res={}x{} | primary={} | hdr={} | gamma={:?} | max_dev={:?} | err={:?}",
                 mon.display_label(),
+                mon.pnp_id,
+                mon.edid_serial,
+                mon.edid_hash,
+                mon.connector_label,
+                mon.output_technology,
+                mon.connector_instance,
+                mon.desktop_origin,
                 mon.monitor_device_path,
                 mon.resolution[0],
                 mon.resolution[1],
@@ -453,6 +658,11 @@ mod tests {
                 mon.read_error
             );
             assert!(!mon.gdi_device_name.is_empty());
+            if mon.pnp_id.eq_ignore_ascii_case("GBT270E") {
+                assert_eq!(mon.edid_serial.as_deref(), Some("20490B002169"));
+                assert!(mon.edid_hash.as_deref().is_some_and(|h| h.len() == 64));
+                assert!(!mon.connector_label.is_empty());
+            }
             if let Some(ref ramp) = mon.current_ramp {
                 assert!(ramp.validate().is_ok());
             }

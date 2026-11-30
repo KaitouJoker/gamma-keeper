@@ -50,6 +50,11 @@ pub struct Text {
     pub badge_identity_ramp: &'static str,
     pub hdr_read_warning: &'static str,
     pub btn_reset_default: &'static str,
+    pub label_edid_serial: &'static str,
+    pub label_connector_port: &'static str,
+    pub label_edid_hash: &'static str,
+    pub label_pnp_id: &'static str,
+    pub label_hardware_path: &'static str,
 
     // Right pane (Restore & Mapping)
     pub right_section_title: &'static str,
@@ -57,7 +62,10 @@ pub struct Text {
     pub saved_monitors_prefix: &'static str,
     pub empty_mapping_live_monitors: &'static str,
     pub badge_manual_match: &'static str,
+    pub badge_match_edid_serial: &'static str,
     pub badge_match_hardware_id: &'static str,
+    pub badge_match_edid_fingerprint: &'static str,
+    pub badge_match_connector_port: &'static str,
     pub badge_match_friendly_name: &'static str,
     pub badge_match_display_slot: &'static str,
     pub badge_match_unmatched: &'static str,
@@ -134,13 +142,21 @@ const KO_TEXT: Text = Text {
     badge_identity_ramp: "기본값 (1.0 선형)",
     hdr_read_warning: "HDR 활성 상태에서는 GDI 감마 변경이 제한될 수 있습니다.",
     btn_reset_default: "기본값(1.0) 복원",
+    label_edid_serial: "EDID 시리얼",
+    label_connector_port: "연결 포트",
+    label_edid_hash: "EDID 지문",
+    label_pnp_id: "PnP ID",
+    label_hardware_path: "장치 경로",
 
     right_section_title: "프로필 불러오기 및 모니터별 선택 적용",
     fallback_profile_name: "프로필 파일",
     saved_monitors_prefix: "저장된 모니터:",
     empty_mapping_live_monitors: "현재 연결된 모니터가 없어 매핑할 대상이 없습니다.",
     badge_manual_match: "수동 선택",
+    badge_match_edid_serial: "EDID 시리얼 일치",
     badge_match_hardware_id: "하드웨어 ID 일치",
+    badge_match_edid_fingerprint: "EDID 지문 일치",
+    badge_match_connector_port: "GPU 포트 일치",
     badge_match_friendly_name: "모델명 일치",
     badge_match_display_slot: "디스플레이 슬롯",
     badge_match_unmatched: "미매칭",
@@ -161,7 +177,7 @@ const KO_TEXT: Text = Text {
     empty_step1_title: "1. 보정 및 전체 백업",
     empty_step1_desc: "Windows 색 교정(dccw.exe) 등으로 보정한 뒤 상단의 '현재 보정값 저장...'으로 모든 모니터를 한 파일에 백업합니다.",
     empty_step2_title: "2. 프로필 파일 열기",
-    empty_step2_desc: "드라이버 재설치 후 '프로필 불러오기...'로 백업 파일을 열면 연결된 모니터를 하드웨어 ID·모델명·슬롯 순으로 자동 매칭합니다.",
+    empty_step2_desc: "드라이버 재설치 후 '프로필 불러오기...'로 백업 파일을 열면 연결된 모니터를 EDID 시리얼·하드웨어 ID·EDID 지문·GPU 포트·모델명·슬롯 순으로 자동 매칭합니다.",
     empty_step3_title: "3. 모니터별 선택 적용",
     empty_step3_desc: "모니터가 추가·교체되었더라도 드롭다운에서 원하는 저장 프로필을 자유롭게 선택해 개별 또는 일괄 적용할 수 있습니다.",
     btn_open_profile_file: "프로필 파일 열기...",
@@ -214,13 +230,21 @@ const EN_TEXT: Text = Text {
     badge_identity_ramp: "Default (1.0 Linear)",
     hdr_read_warning: "GDI gamma changes may be restricted while HDR is active.",
     btn_reset_default: "Reset to Default (1.0)",
+    label_edid_serial: "EDID Serial",
+    label_connector_port: "Connector",
+    label_edid_hash: "EDID Hash",
+    label_pnp_id: "PnP ID",
+    label_hardware_path: "Device Path",
 
     right_section_title: "Load Profile & Per-Monitor Apply",
     fallback_profile_name: "Profile File",
     saved_monitors_prefix: "Saved Monitors:",
     empty_mapping_live_monitors: "No connected monitors available to map.",
     badge_manual_match: "Manual",
+    badge_match_edid_serial: "EDID Serial Match",
     badge_match_hardware_id: "Hardware ID Match",
+    badge_match_edid_fingerprint: "EDID Fingerprint Match",
+    badge_match_connector_port: "GPU Port Match",
     badge_match_friendly_name: "Model Name Match",
     badge_match_display_slot: "Display Slot",
     badge_match_unmatched: "Unmatched",
@@ -241,7 +265,7 @@ const EN_TEXT: Text = Text {
     empty_step1_title: "1. Calibrate & Back Up",
     empty_step1_desc: "Calibrate with Windows Display Color Calibration (dccw.exe) or another tool, then click 'Save Current...' above to back up all monitors into one file.",
     empty_step2_title: "2. Open Profile File",
-    empty_step2_desc: "After reinstalling drivers, click 'Load Profile...' to open your backup; connected monitors are auto-matched by hardware ID, model name, and display slot.",
+    empty_step2_desc: "After reinstalling drivers, click 'Load Profile...' to open your backup; connected monitors are auto-matched by EDID serial, hardware ID, EDID fingerprint, GPU port, model name, and display slot.",
     empty_step3_title: "3. Select & Apply Per Monitor",
     empty_step3_desc: "Even if monitors were added or replaced, pick any saved profile from the dropdown to apply individually or in batch.",
     btn_open_profile_file: "Open Profile File...",
@@ -273,11 +297,46 @@ impl Language {
 impl Text {
     pub fn match_kind_badge(&self, kind: MatchKind) -> &'static str {
         match kind {
+            MatchKind::EdidSerial => self.badge_match_edid_serial,
             MatchKind::HardwareId => self.badge_match_hardware_id,
+            MatchKind::EdidFingerprint => self.badge_match_edid_fingerprint,
+            MatchKind::ConnectorPort => self.badge_match_connector_port,
             MatchKind::FriendlyName => self.badge_match_friendly_name,
             MatchKind::DisplaySlot => self.badge_match_display_slot,
             MatchKind::Unmatched => self.badge_match_unmatched,
         }
+    }
+
+    pub fn edid_serial_short(&self, serial: &str) -> String {
+        format!("SN: {serial}")
+    }
+
+    pub fn hardware_tooltip(
+        &self,
+        pnp_id: &str,
+        edid_serial: Option<&str>,
+        edid_hash: Option<&str>,
+        connector_label: &str,
+        device_path: &str,
+    ) -> String {
+        let mut lines = Vec::new();
+        if !pnp_id.trim().is_empty() {
+            lines.push(format!("{}: {}", self.label_pnp_id, pnp_id.trim()));
+        }
+        if let Some(sn) = edid_serial.map(str::trim).filter(|s| !s.is_empty()) {
+            lines.push(format!("{}: {sn}", self.label_edid_serial));
+        }
+        if !connector_label.trim().is_empty() {
+            lines.push(format!("{}: {}", self.label_connector_port, connector_label.trim()));
+        }
+        if let Some(hash) = edid_hash.map(str::trim).filter(|s| !s.is_empty()) {
+            let short_hash: String = hash.chars().take(16).collect();
+            lines.push(format!("{}: {short_hash}…", self.label_edid_hash));
+        }
+        if !device_path.trim().is_empty() {
+            lines.push(format!("{}: {}", self.label_hardware_path, device_path.trim()));
+        }
+        lines.join("\n")
     }
 
     pub fn monitors_connected_badge(&self, count: usize) -> String {
@@ -639,10 +698,23 @@ mod tests {
             assert!(!t.ramp_len_error(256, 255, 256).is_empty());
             assert!(!t.dc_open_error(r"\\.\DISPLAY1").is_empty());
             assert!(!t.unsupported_profile_version(99, 1).is_empty());
+            assert!(!t.match_kind_badge(MatchKind::EdidSerial).is_empty());
             assert!(!t.match_kind_badge(MatchKind::HardwareId).is_empty());
+            assert!(!t.match_kind_badge(MatchKind::EdidFingerprint).is_empty());
+            assert!(!t.match_kind_badge(MatchKind::ConnectorPort).is_empty());
             assert!(!t.match_kind_badge(MatchKind::FriendlyName).is_empty());
             assert!(!t.match_kind_badge(MatchKind::DisplaySlot).is_empty());
             assert!(!t.match_kind_badge(MatchKind::Unmatched).is_empty());
+            assert!(!t.edid_serial_short("20490B002169").is_empty());
+            assert!(!t
+                .hardware_tooltip(
+                    "GBT270E",
+                    Some("20490B002169"),
+                    Some("d7fd492ed9a65fc8bd721b0881bc89fd"),
+                    "DisplayPort #0",
+                    r"\\?\DISPLAY#GBT270E#1"
+                )
+                .is_empty());
         }
     }
 }
