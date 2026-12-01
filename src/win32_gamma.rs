@@ -1,5 +1,6 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::mem::{size_of, zeroed};
+use std::path::PathBuf;
 
 use windows::Win32::Devices::Display::{
     DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO, DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
@@ -21,25 +22,48 @@ use windows::Win32::Devices::Display::{
     DISPLAYCONFIG_VIDEO_OUTPUT_TECHNOLOGY, DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes,
     QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig,
 };
-use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, LPARAM, RECT};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER,
+    ERROR_SUCCESS, GetLastError, LPARAM, RECT,
+};
 use windows::Win32::Graphics::Gdi::{
     CreateDCW, DISPLAY_DEVICEW, DeleteDC, EnumDisplayDevicesW,
     EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW,
 };
 use windows::Win32::System::Registry::{
-    HKEY, HKEY_LOCAL_MACHINE, KEY_READ, REG_BINARY, REG_VALUE_TYPE, RegCloseKey, RegOpenKeyExW,
-    RegQueryValueExW,
+    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, REG_BINARY,
+    REG_VALUE_TYPE, RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW,
 };
-use windows::Win32::UI::ColorSystem::{GetDeviceGammaRamp, SetDeviceGammaRamp};
-use windows::core::{BOOL, PCWSTR, w};
+use windows::Win32::System::Threading::WaitForSingleObject;
+use windows::Win32::UI::ColorSystem::{
+    CPST_NONE, CPT_ICC, ENUM_TYPE_VERSION, ENUMTYPEW, ET_DEVICECLASS, ET_DEVICENAME,
+    GetColorDirectoryW, GetDeviceGammaRamp, InstallColorProfileW, SetDeviceGammaRamp,
+    UninstallColorProfileW, WCS_PROFILE_MANAGEMENT_SCOPE,
+    WCS_PROFILE_MANAGEMENT_SCOPE_CURRENT_USER, WCS_PROFILE_MANAGEMENT_SCOPE_SYSTEM_WIDE,
+    WcsAssociateColorProfileWithDevice, WcsDisassociateColorProfileFromDevice,
+    WcsEnumColorProfiles, WcsEnumColorProfilesSize, WcsGetCalibrationManagementState,
+    WcsGetDefaultColorProfile, WcsGetDefaultColorProfileSize, WcsGetUsePerUserProfiles,
+    WcsSetCalibrationManagementState, WcsSetDefaultColorProfile, WcsSetUsePerUserProfiles,
+};
+use windows::Win32::UI::Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
+use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
+use windows::core::{BOOL, PCWSTR, PWSTR, w};
 
 use crate::i18n;
+use crate::icc;
 use crate::settings::{Language, detect_windows_language};
 use crate::types::{GammaRamp, LiveMonitor, parse_edid_identity, parse_pnp_id_from_path};
 
+pub const LEGACY_APPLY_STARTUP_ARG: &str = "--apply-startup";
+pub const ENABLE_WCS_CALIBRATION_ARG: &str = "--enable-wcs-calibration";
+
+const LEGACY_STARTUP_RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+const LEGACY_STARTUP_RUN_VALUE: &str = "GammaKeeper";
 const MONITORINFOF_PRIMARY_FLAG: u32 = 1;
 const EDD_GET_DEVICE_INTERFACE_NAME: u32 = 0x1;
 const READBACK_TOLERANCE: u16 = 512;
+const CLASS_MONITOR: u32 = u32::from_be_bytes(*b"mntr");
+const STANDARD_SRGB_PROFILE: &str = "sRGB Color Space Profile.icm";
 
 /// RAII wrapper for a Win32 GDI Display Device Context (`CreateDCW` / `DeleteDC`).
 struct DisplayDc {
@@ -105,7 +129,7 @@ struct GdiMonitorEntry {
     is_primary: bool,
 }
 
-fn to_wide_null(s: &str) -> Vec<u16> {
+pub(crate) fn to_wide_null(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
@@ -399,7 +423,7 @@ unsafe extern "system" fn enum_monitor_proc(
     BOOL(1)
 }
 
-fn query_enum_display_devices_fallback(gdi_device_name: &str) -> (String, String) {
+fn query_enum_display_devices_fallback(gdi_device_name: &str) -> (String, String, String) {
     let wide_name = to_wide_null(gdi_device_name);
 
     let mut dev_iface: DISPLAY_DEVICEW = unsafe { zeroed() };
@@ -421,15 +445,358 @@ fn query_enum_display_devices_fallback(gdi_device_name: &str) -> (String, String
 
     let mut dev_basic: DISPLAY_DEVICEW = unsafe { zeroed() };
     dev_basic.cb = size_of::<DISPLAY_DEVICEW>() as u32;
-    let fallback_name = unsafe {
+    let (fallback_name, wcs_device_id) = unsafe {
         if EnumDisplayDevicesW(PCWSTR(wide_name.as_ptr()), 0, &mut dev_basic, 0).as_bool() {
-            from_wide_slice(&dev_basic.DeviceString)
+            (
+                from_wide_slice(&dev_basic.DeviceString),
+                from_wide_slice(&dev_basic.DeviceID),
+            )
         } else {
-            String::new()
+            (String::new(), String::new())
         }
     };
 
-    (fallback_name, iface_path)
+    (fallback_name, iface_path, wcs_device_id)
+}
+
+/// Removes any legacy `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\GammaKeeper`
+/// startup entry left over from earlier versions (silently ignores missing/inaccessible keys).
+pub fn remove_legacy_startup_run_entry() {
+    let wide_subkey = to_wide_null(LEGACY_STARTUP_RUN_SUBKEY);
+    let wide_name = to_wide_null(LEGACY_STARTUP_RUN_VALUE);
+    let mut hkey = HKEY::default();
+    let open_err = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(wide_subkey.as_ptr()),
+            None,
+            KEY_SET_VALUE,
+            &mut hkey,
+        )
+    };
+    if open_err != ERROR_SUCCESS || hkey.is_invalid() {
+        return;
+    }
+    let guard = RegKeyGuard(hkey);
+    let del_err = unsafe { RegDeleteValueW(guard.0, PCWSTR(wide_name.as_ptr())) };
+    let _ = del_err == ERROR_SUCCESS || del_err == ERROR_FILE_NOT_FOUND;
+}
+
+/// Returns whether Windows Display Calibration management is globally enabled in WCS.
+pub fn is_wcs_calibration_management_enabled() -> bool {
+    let mut enabled = BOOL(0);
+    let ok = unsafe { WcsGetCalibrationManagementState(&mut enabled) };
+    ok.as_bool() && enabled.as_bool()
+}
+
+/// Enables Windows Display Calibration management (`CalibrationManagementEnabled = 1`) in HKLM.
+/// Returns a localized access-denied error if the current process is not elevated.
+pub fn enable_wcs_calibration_management_in(lang: Language) -> Result<(), String> {
+    let t = i18n::text(lang);
+    let ok = unsafe { WcsSetCalibrationManagementState(true) };
+    if ok.as_bool() {
+        return Ok(());
+    }
+    let err = unsafe { GetLastError() };
+    if err == ERROR_ACCESS_DENIED {
+        Err(t.wcs_enable_cal_mgmt_access_denied())
+    } else {
+        Err(t.wcs_enable_cal_mgmt_failed(&format!("Win32 error {}", err.0)))
+    }
+}
+
+/// Ensures Windows Display Calibration management is enabled, prompting for UAC elevation
+/// (`runas --enable-wcs-calibration`) if standard-user permissions are insufficient.
+pub fn enable_wcs_calibration_management_with_uac_in(lang: Language) -> Result<(), String> {
+    if is_wcs_calibration_management_enabled() {
+        return Ok(());
+    }
+    if enable_wcs_calibration_management_in(lang).is_ok() && is_wcs_calibration_management_enabled()
+    {
+        return Ok(());
+    }
+
+    let t = i18n::text(lang);
+    let exe_path = std::env::current_exe()
+        .map_err(|err| t.wcs_enable_cal_mgmt_failed(&err.to_string()))?;
+    let wide_verb = to_wide_null("runas");
+    let wide_exe = to_wide_null(&exe_path.to_string_lossy());
+    let wide_params = to_wide_null(ENABLE_WCS_CALIBRATION_ARG);
+
+    let mut sei: SHELLEXECUTEINFOW = unsafe { zeroed() };
+    sei.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;
+    sei.fMask = SEE_MASK_NOCLOSEPROCESS;
+    sei.lpVerb = PCWSTR(wide_verb.as_ptr());
+    sei.lpFile = PCWSTR(wide_exe.as_ptr());
+    sei.lpParameters = PCWSTR(wide_params.as_ptr());
+    sei.nShow = SW_HIDE.0;
+
+    if let Err(err) = unsafe { ShellExecuteExW(&mut sei) } {
+        return Err(t.wcs_enable_cal_mgmt_failed(&err.to_string()));
+    }
+
+    if !sei.hProcess.is_invalid() {
+        unsafe {
+            let _ = WaitForSingleObject(sei.hProcess, 15_000);
+            let _ = CloseHandle(sei.hProcess);
+        }
+    }
+
+    if is_wcs_calibration_management_enabled() {
+        Ok(())
+    } else {
+        Err(t.wcs_enable_cal_mgmt_access_denied())
+    }
+}
+
+fn query_wcs_use_per_user(wcs_device_id: &str) -> bool {
+    let wide_dev = to_wide_null(wcs_device_id);
+    let mut per_user = BOOL(0);
+    let ok = unsafe {
+        WcsGetUsePerUserProfiles(PCWSTR(wide_dev.as_ptr()), CLASS_MONITOR, &mut per_user)
+    };
+    ok.as_bool() && per_user.as_bool()
+}
+
+fn query_wcs_default_profile(
+    wcs_device_id: &str,
+    scope: WCS_PROFILE_MANAGEMENT_SCOPE,
+) -> Option<String> {
+    let wide_dev = to_wide_null(wcs_device_id);
+    let mut byte_size = 0u32;
+    let size_ok = unsafe {
+        WcsGetDefaultColorProfileSize(
+            scope,
+            PCWSTR(wide_dev.as_ptr()),
+            CPT_ICC,
+            CPST_NONE,
+            0,
+            &mut byte_size,
+        )
+    };
+    if !size_ok.as_bool() || byte_size < 2 || byte_size > 65536 {
+        return None;
+    }
+
+    let word_len = (byte_size as usize).div_ceil(2);
+    let mut buf = vec![0u16; word_len];
+    let byte_cap = (buf.len() * size_of::<u16>()) as u32;
+    let ok = unsafe {
+        WcsGetDefaultColorProfile(
+            scope,
+            PCWSTR(wide_dev.as_ptr()),
+            CPT_ICC,
+            CPST_NONE,
+            0,
+            byte_cap,
+            PWSTR(buf.as_mut_ptr()),
+        )
+    };
+    if !ok.as_bool() {
+        return None;
+    }
+
+    let raw = from_wide_slice(&buf);
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn extract_profile_filename(profile_name_or_path: &str) -> String {
+    let trimmed = profile_name_or_path.trim();
+    std::path::Path::new(trimmed)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(trimmed)
+        .trim()
+        .to_string()
+}
+
+fn query_wcs_calibration_status(
+    wcs_device_id: &str,
+    cal_mgmt_enabled: bool,
+) -> (bool, Option<String>) {
+    let trimmed_id = wcs_device_id.trim();
+    if trimmed_id.is_empty() {
+        return (false, None);
+    }
+
+    let wcs_per_user = query_wcs_use_per_user(trimmed_id);
+    if !cal_mgmt_enabled {
+        return (wcs_per_user, None);
+    }
+
+    let primary_scope = if wcs_per_user {
+        WCS_PROFILE_MANAGEMENT_SCOPE_CURRENT_USER
+    } else {
+        WCS_PROFILE_MANAGEMENT_SCOPE_SYSTEM_WIDE
+    };
+
+    let active = query_wcs_default_profile(trimmed_id, primary_scope).or_else(|| {
+        if wcs_per_user {
+            query_wcs_default_profile(trimmed_id, WCS_PROFILE_MANAGEMENT_SCOPE_SYSTEM_WIDE)
+        } else {
+            None
+        }
+    });
+
+    let profile = active
+        .map(|name| extract_profile_filename(&name))
+        .filter(|filename| {
+            !filename.is_empty() && !filename.eq_ignore_ascii_case(STANDARD_SRGB_PROFILE)
+        });
+
+    (wcs_per_user, profile)
+}
+
+fn enum_wcs_profiles_for_device(
+    wcs_device_id: &str,
+    scope: WCS_PROFILE_MANAGEMENT_SCOPE,
+) -> Vec<String> {
+    let wide_dev = to_wide_null(wcs_device_id);
+    let enum_record = ENUMTYPEW {
+        dwSize: size_of::<ENUMTYPEW>() as u32,
+        dwVersion: ENUM_TYPE_VERSION,
+        dwFields: ET_DEVICENAME | ET_DEVICECLASS,
+        pDeviceName: PCWSTR(wide_dev.as_ptr()),
+        dwDeviceClass: CLASS_MONITOR,
+        ..Default::default()
+    };
+
+    let mut byte_size = 0u32;
+    let size_ok = unsafe { WcsEnumColorProfilesSize(scope, &enum_record, &mut byte_size) };
+    if !size_ok.as_bool() || byte_size < 2 || byte_size > 262_144 {
+        return Vec::new();
+    }
+
+    let mut buf = vec![0u8; byte_size as usize];
+    let mut count = 0u32;
+    let enum_ok = unsafe { WcsEnumColorProfiles(scope, &enum_record, &mut buf, Some(&mut count)) };
+    if !enum_ok.as_bool() {
+        return Vec::new();
+    }
+
+    let wide: Vec<u16> = buf
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect();
+
+    let mut profiles = Vec::new();
+    for segment in wide.split(|&ch| ch == 0) {
+        if segment.is_empty() {
+            break;
+        }
+        let s = String::from_utf16_lossy(segment).trim().to_string();
+        if !s.is_empty() {
+            profiles.push(s);
+        }
+    }
+    profiles
+}
+
+fn get_color_directory() -> Option<PathBuf> {
+    let mut byte_size = 0u32;
+    let _ = unsafe { GetColorDirectoryW(PCWSTR::null(), None, &mut byte_size) };
+    if byte_size < 2 || byte_size > 65_536 {
+        return None;
+    }
+    let word_len = (byte_size as usize).div_ceil(2);
+    let mut buf = vec![0u16; word_len];
+    let ok = unsafe { GetColorDirectoryW(PCWSTR::null(), Some(PWSTR(buf.as_mut_ptr())), &mut byte_size) };
+    if !ok.as_bool() {
+        return None;
+    }
+    let s = from_wide_slice(&buf);
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(trimmed))
+    }
+}
+
+fn standard_srgb_profile_path() -> PathBuf {
+    if let Some(dir) = get_color_directory() {
+        return dir.join(STANDARD_SRGB_PROFILE);
+    }
+    let root = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    root.join("System32")
+        .join("spool")
+        .join("drivers")
+        .join("color")
+        .join(STANDARD_SRGB_PROFILE)
+}
+
+fn collect_all_associated_gamma_keeper_profiles() -> HashSet<String> {
+    let mut active = HashSet::new();
+    let mut gdi_entries: Vec<GdiMonitorEntry> = Vec::new();
+    unsafe {
+        let _ = EnumDisplayMonitors(
+            None,
+            None,
+            Some(enum_monitor_proc),
+            LPARAM(&mut gdi_entries as *mut Vec<GdiMonitorEntry> as isize),
+        );
+    }
+    for entry in gdi_entries {
+        let (_, _, wcs_id) = query_enum_display_devices_fallback(&entry.gdi_device_name);
+        let trimmed = wcs_id.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        for prof in enum_wcs_profiles_for_device(trimmed, WCS_PROFILE_MANAGEMENT_SCOPE_CURRENT_USER)
+        {
+            let name = extract_profile_filename(&prof);
+            if icc::is_gamma_keeper_profile_name(&name) {
+                active.insert(name.to_ascii_lowercase());
+            }
+        }
+    }
+    active
+}
+
+fn uninstall_unused_gamma_keeper_profiles(candidates: &[String], keep_filename: Option<&str>) {
+    if candidates.is_empty() {
+        return;
+    }
+    let active_everywhere = collect_all_associated_gamma_keeper_profiles();
+    let color_dir = get_color_directory();
+
+    for cand in candidates {
+        let filename = extract_profile_filename(cand);
+        if !icc::is_gamma_keeper_profile_name(&filename) {
+            continue;
+        }
+        if keep_filename.is_some_and(|k| k.eq_ignore_ascii_case(&filename)) {
+            continue;
+        }
+        if active_everywhere.contains(&filename.to_ascii_lowercase()) {
+            continue;
+        }
+
+        let wide_name = to_wide_null(&filename);
+        let uninstalled = unsafe {
+            UninstallColorProfileW(PCWSTR::null(), PCWSTR(wide_name.as_ptr()), true)
+        };
+        if !uninstalled.as_bool()
+            && let Some(ref dir) = color_dir
+        {
+            let _ = std::fs::remove_file(dir.join(&filename));
+        }
+    }
+}
+
+struct TempIccDirGuard(PathBuf);
+
+impl Drop for TempIccDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 /// Natural numeric suffix sort key for names like `\\.\DISPLAY1`, `\\.\DISPLAY2`, `\\.\DISPLAY10`.
@@ -454,6 +821,7 @@ pub fn enumerate_monitors() -> Vec<LiveMonitor> {
 /// Enumerates all active Windows display monitors with localized read errors in `lang`.
 pub fn enumerate_monitors_in(lang: Language) -> Vec<LiveMonitor> {
     let config_meta = query_display_config_meta();
+    let cal_mgmt_enabled = is_wcs_calibration_management_enabled();
     let mut gdi_entries: Vec<GdiMonitorEntry> = Vec::new();
 
     unsafe {
@@ -470,7 +838,7 @@ pub fn enumerate_monitors_in(lang: Language) -> Vec<LiveMonitor> {
         .map(|entry| {
             let key = entry.gdi_device_name.to_ascii_uppercase();
             let meta = config_meta.get(&key);
-            let (fallback_name, fallback_path) =
+            let (fallback_name, fallback_path, wcs_device_id) =
                 query_enum_display_devices_fallback(&entry.gdi_device_name);
 
             let friendly_name = meta
@@ -502,6 +870,8 @@ pub fn enumerate_monitors_in(lang: Language) -> Vec<LiveMonitor> {
             let output_technology = meta.and_then(|m| m.output_technology);
             let connector_instance = meta.and_then(|m| m.connector_instance);
             let hdr_enabled = meta.map(|m| m.hdr_enabled).unwrap_or(false);
+            let (wcs_per_user, wcs_calibration_profile) =
+                query_wcs_calibration_status(&wcs_device_id, cal_mgmt_enabled);
 
             let (current_ramp, read_error) = match read_monitor_gamma_in(&entry.gdi_device_name, lang) {
                 Ok(ramp) => (Some(ramp), None),
@@ -522,6 +892,8 @@ pub fn enumerate_monitors_in(lang: Language) -> Vec<LiveMonitor> {
                 resolution: entry.resolution,
                 is_primary: entry.is_primary,
                 hdr_enabled,
+                wcs_calibration_profile,
+                wcs_per_user,
                 current_ramp,
                 read_error,
             }
@@ -550,7 +922,7 @@ fn read_ramp_on_dc(hdc: HDC, gdi_device_name: &str, lang: Language) -> Result<Ga
     })
 }
 
-fn max_ramp_diff(a: &GammaRamp, b: &GammaRamp) -> u16 {
+pub(crate) fn max_ramp_diff(a: &GammaRamp, b: &GammaRamp) -> u16 {
     let mut max_diff = 0u16;
     for (ca, cb) in [
         (&a.red, &b.red),
@@ -629,6 +1001,264 @@ pub fn reset_monitor_gamma_in(gdi_device_name: &str, lang: Language) -> Result<(
     apply_monitor_gamma_in(gdi_device_name, &GammaRamp::identity(), lang)
 }
 
+/// Applies `ramp` immediately via GDI `SetDeviceGammaRamp` (with read-back check) and persists it
+/// natively in Windows Color System (`CURRENT_USER`) as an ICC v2.4 `vcgt` profile.
+pub fn apply_and_persist_monitor_gamma(mon: &LiveMonitor, ramp: &GammaRamp) -> Result<(), String> {
+    apply_and_persist_monitor_gamma_in(mon, ramp, detect_windows_language())
+}
+
+/// Applies `ramp` immediately via GDI and persists it natively as a per-user WCS ICC `vcgt` profile.
+/// If `ramp` is linear identity (`1.0`), clears any custom calibration and sets `sRGB` in `CURRENT_USER`.
+pub fn apply_and_persist_monitor_gamma_in(
+    mon: &LiveMonitor,
+    ramp: &GammaRamp,
+    lang: Language,
+) -> Result<(), String> {
+    let t = i18n::text(lang);
+    apply_monitor_gamma_in(&mon.gdi_device_name, ramp, lang)?;
+
+    if ramp.is_identity() {
+        clear_monitor_wcs_calibration_in(&mon.gdi_device_name, lang)?;
+        return Ok(());
+    }
+
+    let (_, _, wcs_device_id) = query_enum_display_devices_fallback(&mon.gdi_device_name);
+    let wcs_id = wcs_device_id.trim();
+    if wcs_id.is_empty() {
+        return Err(t.wcs_device_not_found(&mon.gdi_device_name));
+    }
+
+    let pnp = if !mon.pnp_id.trim().is_empty() {
+        mon.pnp_id.as_str()
+    } else {
+        "Display"
+    };
+    let serial_or_slot = mon
+        .edid_serial
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| mon.gdi_device_name.trim());
+    let filename = icc::gamma_keeper_profile_filename(pnp, serial_or_slot, ramp);
+    let desc = icc::format_icc_description(&mon.friendly_name, pnp, ramp);
+    let icc_bytes = icc::build_vcgt_icc_profile_in(ramp, &desc, lang)?;
+
+    let temp_dir = std::env::temp_dir().join(format!(
+        "gamma_keeper_icc_{}_{}",
+        std::process::id(),
+        icc::ramp_short_hash(ramp)
+    ));
+    std::fs::create_dir_all(&temp_dir)
+        .map_err(|err| t.wcs_icc_write_failed(&mon.gdi_device_name, &err.to_string()))?;
+    let _temp_guard = TempIccDirGuard(temp_dir.clone());
+    let temp_icc_path = temp_dir.join(&filename);
+    std::fs::write(&temp_icc_path, &icc_bytes)
+        .map_err(|err| t.wcs_icc_write_failed(&mon.gdi_device_name, &err.to_string()))?;
+
+    let wide_dev = to_wide_null(wcs_id);
+    let set_per_user_ok = unsafe {
+        WcsSetUsePerUserProfiles(PCWSTR(wide_dev.as_ptr()), CLASS_MONITOR, true)
+    };
+    if !set_per_user_ok.as_bool() {
+        let err_code = unsafe { GetLastError().0 };
+        return Err(t.wcs_set_per_user_failed(&mon.gdi_device_name, err_code));
+    }
+
+    let previous_associated =
+        enum_wcs_profiles_for_device(wcs_id, WCS_PROFILE_MANAGEMENT_SCOPE_CURRENT_USER);
+
+    let wide_temp_path = to_wide_null(&temp_icc_path.to_string_lossy());
+    let install_ok = unsafe {
+        InstallColorProfileW(PCWSTR::null(), PCWSTR(wide_temp_path.as_ptr()))
+    };
+    if !install_ok.as_bool() {
+        let err_code = unsafe { GetLastError().0 };
+        return Err(t.wcs_icc_install_failed(&mon.gdi_device_name, err_code));
+    }
+
+    let wide_filename = to_wide_null(&filename);
+    let assoc_ok = unsafe {
+        WcsAssociateColorProfileWithDevice(
+            WCS_PROFILE_MANAGEMENT_SCOPE_CURRENT_USER,
+            PCWSTR(wide_filename.as_ptr()),
+            PCWSTR(wide_dev.as_ptr()),
+        )
+    };
+    if !assoc_ok.as_bool() {
+        let err_code = unsafe { GetLastError().0 };
+        return Err(t.wcs_icc_associate_failed(&mon.gdi_device_name, err_code));
+    }
+
+    let set_default_ok = unsafe {
+        WcsSetDefaultColorProfile(
+            WCS_PROFILE_MANAGEMENT_SCOPE_CURRENT_USER,
+            PCWSTR(wide_dev.as_ptr()),
+            CPT_ICC,
+            CPST_NONE,
+            0,
+            PCWSTR(wide_filename.as_ptr()),
+        )
+    };
+    if !set_default_ok.as_bool() {
+        let err_code = unsafe { GetLastError().0 };
+        return Err(t.wcs_icc_set_default_failed(&mon.gdi_device_name, err_code));
+    }
+
+    // Disassociate any older GammaKeeper_*.icc or Windows CalibratedDisplayProfile* from CURRENT_USER.
+    let mut old_gk_profiles = Vec::new();
+    for associated in previous_associated {
+        let old_name = extract_profile_filename(&associated);
+        if old_name.eq_ignore_ascii_case(&filename) {
+            continue;
+        }
+        let is_gk = icc::is_gamma_keeper_profile_name(&old_name);
+        let is_dccw = old_name
+            .to_ascii_lowercase()
+            .starts_with("calibrateddisplayprofile");
+        if is_gk || is_dccw {
+            let wide_old = to_wide_null(&old_name);
+            unsafe {
+                let _ = WcsDisassociateColorProfileFromDevice(
+                    WCS_PROFILE_MANAGEMENT_SCOPE_CURRENT_USER,
+                    PCWSTR(wide_old.as_ptr()),
+                    PCWSTR(wide_dev.as_ptr()),
+                );
+            }
+            if is_gk {
+                old_gk_profiles.push(old_name);
+            }
+        }
+    }
+    uninstall_unused_gamma_keeper_profiles(&old_gk_profiles, Some(&filename));
+
+    // Preserve the exact GDI LUT in case WCS profile switching modified the adapter ramp.
+    if read_monitor_gamma_in(&mon.gdi_device_name, lang)
+        .map(|cur| max_ramp_diff(&cur, ramp) > READBACK_TOLERANCE)
+        .unwrap_or(true)
+    {
+        let _ = apply_monitor_gamma_in(&mon.gdi_device_name, ramp, lang);
+    }
+
+    Ok(())
+}
+
+/// Resets the specified monitor to linear `1.0` via GDI and restores `sRGB Color Space Profile.icm`
+/// in `CURRENT_USER` WCS scope so Windows natively boots/unlocks to linear `1.0`.
+pub fn reset_and_persist_monitor_gamma(mon: &LiveMonitor) -> Result<(), String> {
+    reset_and_persist_monitor_gamma_in(mon, detect_windows_language())
+}
+
+/// Resets the specified monitor to linear `1.0` via GDI and clears per-user WCS calibration.
+pub fn reset_and_persist_monitor_gamma_in(mon: &LiveMonitor, lang: Language) -> Result<(), String> {
+    reset_monitor_gamma_in(&mon.gdi_device_name, lang)?;
+    clear_monitor_wcs_calibration_in(&mon.gdi_device_name, lang)?;
+    Ok(())
+}
+
+/// Clears Windows Display Calibration (`CalibratedDisplayProfile-*`) for `gdi_device_name`
+/// in the current user's WCS scope (without Admin UAC) by enabling per-user profiles and
+/// overriding with `sRGB Color Space Profile.icm` (or disassociating calibrated profiles).
+pub fn clear_monitor_wcs_calibration(gdi_device_name: &str) -> Result<String, String> {
+    clear_monitor_wcs_calibration_in(gdi_device_name, detect_windows_language())
+}
+
+/// Clears Windows Display Calibration for `gdi_device_name` in `CURRENT_USER` scope with localized messages.
+pub fn clear_monitor_wcs_calibration_in(
+    gdi_device_name: &str,
+    lang: Language,
+) -> Result<String, String> {
+    let t = i18n::text(lang);
+    let (_, _, wcs_device_id) = query_enum_display_devices_fallback(gdi_device_name);
+    let wcs_id = wcs_device_id.trim();
+    if wcs_id.is_empty() {
+        return Err(t.wcs_device_not_found(gdi_device_name));
+    }
+
+    let (_, previous_profile) =
+        query_wcs_calibration_status(wcs_id, is_wcs_calibration_management_enabled());
+    let preserved_ramp = read_monitor_gamma_in(gdi_device_name, lang).ok();
+
+    let wide_dev = to_wide_null(wcs_id);
+    let set_per_user_ok = unsafe {
+        WcsSetUsePerUserProfiles(PCWSTR(wide_dev.as_ptr()), CLASS_MONITOR, true)
+    };
+    if !set_per_user_ok.as_bool() {
+        let err_code = unsafe { GetLastError().0 };
+        return Err(t.wcs_set_per_user_failed(gdi_device_name, err_code));
+    }
+
+    // Disassociate any Windows-generated CalibratedDisplayProfile* or GammaKeeper_* entries from CURRENT_USER.
+    let mut old_gk_profiles = Vec::new();
+    for associated in enum_wcs_profiles_for_device(wcs_id, WCS_PROFILE_MANAGEMENT_SCOPE_CURRENT_USER) {
+        let filename = extract_profile_filename(&associated);
+        let is_gk = icc::is_gamma_keeper_profile_name(&filename);
+        let is_dccw = filename
+            .to_ascii_lowercase()
+            .starts_with("calibrateddisplayprofile");
+        if is_gk || is_dccw {
+            let wide_prof = to_wide_null(&filename);
+            unsafe {
+                let _ = WcsDisassociateColorProfileFromDevice(
+                    WCS_PROFILE_MANAGEMENT_SCOPE_CURRENT_USER,
+                    PCWSTR(wide_prof.as_ptr()),
+                    PCWSTR(wide_dev.as_ptr()),
+                );
+            }
+            if is_gk {
+                old_gk_profiles.push(filename);
+            }
+        }
+    }
+
+    if standard_srgb_profile_path().is_file() {
+        let wide_srgb = to_wide_null(STANDARD_SRGB_PROFILE);
+        unsafe {
+            let _ = WcsAssociateColorProfileWithDevice(
+                WCS_PROFILE_MANAGEMENT_SCOPE_CURRENT_USER,
+                PCWSTR(wide_srgb.as_ptr()),
+                PCWSTR(wide_dev.as_ptr()),
+            );
+        }
+        let set_default_ok = unsafe {
+            WcsSetDefaultColorProfile(
+                WCS_PROFILE_MANAGEMENT_SCOPE_CURRENT_USER,
+                PCWSTR(wide_dev.as_ptr()),
+                CPT_ICC,
+                CPST_NONE,
+                0,
+                PCWSTR(wide_srgb.as_ptr()),
+            )
+        };
+        if !set_default_ok.as_bool() {
+            let err_code = unsafe { GetLastError().0 };
+            return Err(t.wcs_clear_profile_failed(gdi_device_name, err_code));
+        }
+    } else if let Some(ref prev) = previous_profile {
+        let wide_prev = to_wide_null(prev);
+        let disassoc_ok = unsafe {
+            WcsDisassociateColorProfileFromDevice(
+                WCS_PROFILE_MANAGEMENT_SCOPE_CURRENT_USER,
+                PCWSTR(wide_prev.as_ptr()),
+                PCWSTR(wide_dev.as_ptr()),
+            )
+        };
+        if !disassoc_ok.as_bool() {
+            let err_code = unsafe { GetLastError().0 };
+            return Err(t.wcs_clear_profile_failed(gdi_device_name, err_code));
+        }
+    }
+
+    uninstall_unused_gamma_keeper_profiles(&old_gk_profiles, None);
+
+    // Preserve the active LUT in case Windows WCS touched the adapter ramp on profile change.
+    if let Some(ramp) = preserved_ramp {
+        let _ = apply_monitor_gamma_in(gdi_device_name, &ramp, lang);
+    }
+
+    let cleared_name = previous_profile.as_deref().unwrap_or("Windows Calibration");
+    Ok(t.wcs_clear_ok(gdi_device_name, cleared_name))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -639,7 +1269,7 @@ mod tests {
         println!("Detected {} monitor(s):", monitors.len());
         for mon in &monitors {
             println!(
-                "  {} | pnp={} | sn={:?} | hash={:?} | conn={} (tech={:?}, inst={:?}) | origin={:?} | path={} | res={}x{} | primary={} | hdr={} | gamma={:?} | max_dev={:?} | err={:?}",
+                "  {} | pnp={} | sn={:?} | hash={:?} | conn={} (tech={:?}, inst={:?}) | origin={:?} | path={} | res={}x{} | primary={} | hdr={} | wcs_per_user={} | wcs_cal={:?} | gamma={:?} | max_dev={:?} | err={:?}",
                 mon.display_label(),
                 mon.pnp_id,
                 mon.edid_serial,
@@ -653,6 +1283,8 @@ mod tests {
                 mon.resolution[1],
                 mon.is_primary,
                 mon.hdr_enabled,
+                mon.wcs_per_user,
+                mon.wcs_calibration_profile,
                 mon.current_ramp.as_ref().map(|r| r.estimate_rgb_gamma()),
                 mon.current_ramp.as_ref().map(|r| r.max_deviation_from_linear()),
                 mon.read_error
@@ -662,6 +1294,13 @@ mod tests {
                 assert_eq!(mon.edid_serial.as_deref(), Some("20490B002169"));
                 assert!(mon.edid_hash.as_deref().is_some_and(|h| h.len() == 64));
                 assert!(!mon.connector_label.is_empty());
+                assert!(mon.wcs_per_user);
+                if let Some(ref prof) = mon.wcs_calibration_profile {
+                    assert!(
+                        !prof.eq_ignore_ascii_case(STANDARD_SRGB_PROFILE),
+                        "sRGB default should be filtered to None"
+                    );
+                }
             }
             if let Some(ref ramp) = mon.current_ramp {
                 assert!(ramp.validate().is_ok());
@@ -676,5 +1315,14 @@ mod tests {
         assert_ne!(ko_err, en_err);
         assert!(ko_err.contains(r"\\.\DISPLAY9999"));
         assert!(en_err.contains(r"\\.\DISPLAY9999"));
+    }
+
+    #[test]
+    fn color_directory_and_srgb_profile_exist_and_wcs_state_is_readable() {
+        let dir = get_color_directory().expect("Windows color directory should resolve");
+        assert!(dir.is_dir(), "expected color dir to exist: {}", dir.display());
+        let srgb = standard_srgb_profile_path();
+        assert!(srgb.is_file(), "expected sRGB profile to exist: {}", srgb.display());
+        let _enabled = is_wcs_calibration_management_enabled();
     }
 }

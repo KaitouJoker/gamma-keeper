@@ -227,15 +227,28 @@ pub fn status_banner(
     text: &Text,
     theme: &FluentTheme,
 ) -> bool {
-    status_banner_response(ui, banner, text, theme).inner
+    status_banner_response(ui, banner, None, text, theme).inner.0
+}
+
+/// Renders a dismissible Fluent 2 status banner with an optional action button.
+/// Returns `(dismissed, action_clicked)`.
+pub fn action_status_banner(
+    ui: &mut Ui,
+    banner: &BannerMessage,
+    action_label: Option<&str>,
+    text: &Text,
+    theme: &FluentTheme,
+) -> (bool, bool) {
+    status_banner_response(ui, banner, action_label, text, theme).inner
 }
 
 fn status_banner_response(
     ui: &mut Ui,
     banner: &BannerMessage,
+    action_label: Option<&str>,
     text: &Text,
     theme: &FluentTheme,
-) -> egui::InnerResponse<bool> {
+) -> egui::InnerResponse<(bool, bool)> {
     let (fg, bg) = tone_colors(banner.tone, theme);
 
     Frame::new()
@@ -246,6 +259,7 @@ fn status_banner_response(
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             let mut dismissed = false;
+            let mut action_clicked = false;
 
             ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
                 if ui
@@ -261,6 +275,26 @@ fn status_banner_response(
                     .clicked()
                 {
                     dismissed = true;
+                }
+
+                if let Some(label) = action_label {
+                    if ui
+                        .add(
+                            Button::new(
+                                RichText::new(label)
+                                    .size(11.5)
+                                    .strong()
+                                    .color(theme.text_primary),
+                            )
+                            .fill(theme.card)
+                            .stroke(Stroke::new(1.0, theme.stroke_strong))
+                            .corner_radius(theme.control_rounding())
+                            .min_size(Vec2::new(0.0, 24.0)),
+                        )
+                        .clicked()
+                    {
+                        action_clicked = true;
+                    }
                 }
 
                 ui.with_layout(Layout::left_to_right(Align::Min), |ui| {
@@ -282,7 +316,7 @@ fn status_banner_response(
                 });
             });
 
-            dismissed
+            (dismissed, action_clicked)
         })
 }
 
@@ -486,7 +520,7 @@ mod tests {
             CentralPanel::default()
                 .frame(Frame::new().inner_margin(Margin::same(18)))
                 .show(ui, |ui| {
-                    let resp = status_banner_response(ui, &banner, text, &theme);
+                    let resp = status_banner_response(ui, &banner, None, text, &theme);
                     banner_rect = resp.response.rect;
                     ui.add_space(12.0);
                     remaining_height = ui.available_height();
@@ -550,5 +584,42 @@ mod tests {
         assert_eq!(match_kind_tone(MatchKind::FriendlyName), BadgeTone::Accent);
         assert_eq!(match_kind_tone(MatchKind::DisplaySlot), BadgeTone::Warning);
         assert_eq!(match_kind_tone(MatchKind::Unmatched), BadgeTone::Neutral);
+    }
+
+    #[test]
+    fn action_status_banner_renders_compactly_with_action_button() {
+        let ctx = Context::default();
+        let theme = FluentTheme::dark();
+        let text = i18n::text(Language::En);
+        let banner = BannerMessage::warning(text.wcs_cal_mgmt_disabled_banner);
+
+        let raw_input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(860.0, 580.0))),
+            ..Default::default()
+        };
+
+        let mut banner_rect = Rect::NOTHING;
+        let mut output = ctx.run_ui(raw_input, |ui| {
+            CentralPanel::default()
+                .frame(Frame::new().inner_margin(Margin::same(18)))
+                .show(ui, |ui| {
+                    let resp = status_banner_response(
+                        ui,
+                        &banner,
+                        Some(text.btn_enable_wcs_cal_mgmt),
+                        text,
+                        &theme,
+                    );
+                    banner_rect = resp.response.rect;
+                });
+        });
+        output.textures_delta.clear();
+
+        assert!(
+            banner_rect.height() > 20.0 && banner_rect.height() < 100.0,
+            "expected compact action banner height (< 100px), got {}",
+            banner_rect.height()
+        );
+        assert!(banner_rect.width() > 750.0);
     }
 }

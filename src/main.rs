@@ -7,7 +7,7 @@ mod ui_widgets;
 use std::sync::Arc;
 
 use eframe::egui;
-use gamma_keeper::{i18n, settings};
+use gamma_keeper::{i18n, settings, win32_gamma};
 
 const APP_ICON_RGBA: &[u8] = include_bytes!("../assets/icon_64.rgba");
 
@@ -21,6 +21,28 @@ fn load_app_icon() -> Arc<egui::IconData> {
 }
 
 fn main() -> eframe::Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+
+    if args
+        .iter()
+        .any(|arg| arg == win32_gamma::LEGACY_APPLY_STARTUP_ARG)
+    {
+        win32_gamma::remove_legacy_startup_run_entry();
+        return Ok(());
+    }
+
+    if args
+        .iter()
+        .any(|arg| arg == win32_gamma::ENABLE_WCS_CALIBRATION_ARG)
+    {
+        let initial_settings = settings::load_settings().unwrap_or_default();
+        let lang = settings::resolve_initial_language(&initial_settings);
+        let _ = win32_gamma::enable_wcs_calibration_management_in(lang);
+        return Ok(());
+    }
+
+    win32_gamma::remove_legacy_startup_run_entry();
+
     let initial_settings = settings::load_settings().unwrap_or_default();
     let initial_lang = settings::resolve_initial_language(&initial_settings);
     let initial_text = i18n::text(initial_lang);

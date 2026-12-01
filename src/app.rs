@@ -10,14 +10,18 @@ use gamma_keeper::win32_gamma;
 
 use crate::theme::{apply_theme, configure_fonts, FluentTheme, ThemeMode};
 use crate::ui_widgets::{
-    accent_button, draw_gamma_curve, fluent_card, language_switcher, match_kind_tone,
-    secondary_button, status_badge, status_banner, subtle_panel, BadgeTone, BannerMessage,
+    accent_button, action_status_banner, draw_gamma_curve, fluent_card, language_switcher,
+    match_kind_tone, secondary_button, status_badge, status_badge_response, status_banner,
+    subtle_panel, BadgeTone, BannerMessage,
 };
 
 pub struct GammaKeeperApp {
     theme: FluentTheme,
     settings: AppSettings,
     language: Language,
+    wcs_cal_mgmt_enabled: bool,
+    wcs_cal_mgmt_warning_dismissed: bool,
+    wcs_warning_dismissed: bool,
     live_monitors: Vec<LiveMonitor>,
     profile_note_input: String,
     loaded_profile: Option<GammaProfile>,
@@ -39,6 +43,7 @@ impl GammaKeeperApp {
 
         let language = settings::resolve_initial_language(&initial_settings);
         let t = i18n::text(language);
+        let wcs_cal_mgmt_enabled = win32_gamma::is_wcs_calibration_management_enabled();
         let live_monitors = win32_gamma::enumerate_monitors_in(language);
         let banner = if live_monitors.is_empty() {
             Some(BannerMessage::warning(t.banner_no_monitors_startup))
@@ -50,6 +55,9 @@ impl GammaKeeperApp {
             theme,
             settings: initial_settings,
             language,
+            wcs_cal_mgmt_enabled,
+            wcs_cal_mgmt_warning_dismissed: false,
+            wcs_warning_dismissed: false,
             live_monitors,
             profile_note_input: String::new(),
             loaded_profile: None,
@@ -87,6 +95,7 @@ impl GammaKeeperApp {
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(t.window_title.to_owned()));
 
         // Re-enumerate monitors so any driver/OS read_error strings update to the new language.
+        self.wcs_cal_mgmt_enabled = win32_gamma::is_wcs_calibration_management_enabled();
         self.live_monitors = win32_gamma::enumerate_monitors_in(self.language);
         self.sync_mappings_with_live_monitors();
         for mapping in &mut self.mappings {
@@ -101,6 +110,7 @@ impl GammaKeeperApp {
     }
 
     fn refresh_monitors(&mut self) {
+        self.wcs_cal_mgmt_enabled = win32_gamma::is_wcs_calibration_management_enabled();
         self.live_monitors = win32_gamma::enumerate_monitors_in(self.language);
         self.sync_mappings_with_live_monitors();
         let t = self.text();
@@ -241,17 +251,50 @@ impl GammaKeeperApp {
         }
     }
 
-    fn reset_single_monitor(&mut self, gdi_device_name: &str, display_name: &str) {
+    fn enable_wcs_calibration_management(&mut self) {
         let t = self.text();
-        match win32_gamma::reset_monitor_gamma_in(gdi_device_name, self.language) {
+        match win32_gamma::enable_wcs_calibration_management_with_uac_in(self.language) {
             Ok(()) => {
+                self.wcs_cal_mgmt_enabled = win32_gamma::is_wcs_calibration_management_enabled();
                 self.live_monitors = win32_gamma::enumerate_monitors_in(self.language);
                 self.sync_mappings_with_live_monitors();
-                self.banner = Some(BannerMessage::success(t.reset_monitor_ok(display_name)));
+                self.banner = Some(BannerMessage::success(t.wcs_cal_mgmt_enabled_banner));
+            }
+            Err(err) => {
+                self.wcs_cal_mgmt_enabled = win32_gamma::is_wcs_calibration_management_enabled();
+                self.banner = Some(BannerMessage::error(err));
+            }
+        }
+    }
+
+    fn clear_monitor_wcs_calibration(&mut self, gdi_device_name: &str, display_name: &str) {
+        let t = self.text();
+        match win32_gamma::clear_monitor_wcs_calibration_in(gdi_device_name, self.language) {
+            Ok(msg) => {
+                self.live_monitors = win32_gamma::enumerate_monitors_in(self.language);
+                self.sync_mappings_with_live_monitors();
+                self.banner = Some(BannerMessage::success(msg));
+            }
+            Err(err) => {
+                self.banner = Some(BannerMessage::error(t.wcs_clear_err(display_name, &err)));
+            }
+        }
+    }
+
+    fn reset_single_monitor(&mut self, monitor: &LiveMonitor) {
+        let t = self.text();
+        let display_name = monitor.display_label_in(self.language);
+        let result = win32_gamma::reset_and_persist_monitor_gamma_in(monitor, self.language);
+        self.live_monitors = win32_gamma::enumerate_monitors_in(self.language);
+        self.sync_mappings_with_live_monitors();
+
+        match result {
+            Ok(()) => {
+                self.banner = Some(BannerMessage::success(t.reset_persisted_ok(&display_name)));
             }
             Err(err) => {
                 self.banner = Some(BannerMessage::error(
-                    t.reset_monitor_err(display_name, &err),
+                    t.reset_monitor_err(&display_name, &err),
                 ));
             }
         }
@@ -262,7 +305,7 @@ impl GammaKeeperApp {
         let Some(profile) = &self.loaded_profile else {
             return;
         };
-        let Some(live) = self.live_monitors.get(live_idx) else {
+        let Some(live) = self.live_monitors.get(live_idx).cloned() else {
             return;
         };
         let Some(mapping) = self.mappings.get_mut(live_idx) else {
@@ -277,28 +320,57 @@ impl GammaKeeperApp {
             return;
         };
 
+        let target_ramp = saved.ramp.clone();
+        let is_identity = target_ramp.is_identity();
         let result =
-            win32_gamma::apply_monitor_gamma_in(&live.gdi_device_name, &saved.ramp, self.language);
+            win32_gamma::apply_and_persist_monitor_gamma_in(&live, &target_ramp, self.language);
         let live_label = live.display_label_in(self.language);
         let saved_label = saved.display_label_in(self.language);
 
-        match result {
+        let succeeded = match result {
             Ok(()) => {
-                mapping.last_status = Some(Ok(t.row_applied_status(saved_idx, &saved_label)));
+                mapping.last_status = Some(Ok(if is_identity {
+                    t.row_applied_status(saved_idx, &saved_label)
+                } else {
+                    t.status_persisted_icc_short.to_owned()
+                }));
+                true
+            }
+            Err(err) => {
+                mapping.last_status = Some(Err(err.clone()));
+                self.banner = Some(BannerMessage::error(t.apply_single_err(&live_label, &err)));
+                false
+            }
+        };
+
+        self.live_monitors = win32_gamma::enumerate_monitors_in(self.language);
+        self.sync_mappings_with_live_monitors();
+
+        if succeeded {
+            let active_icc = self
+                .live_monitors
+                .iter()
+                .find(|m| m.gdi_device_name.eq_ignore_ascii_case(&live.gdi_device_name))
+                .filter(|m| m.is_persistent_gamma_keeper_icc())
+                .and_then(|m| m.wcs_calibration_profile.as_deref());
+
+            if let Some(profile_name) = active_icc {
+                self.banner = Some(BannerMessage::success(t.apply_persisted_icc_ok(
+                    &live_label,
+                    saved_idx,
+                    &saved_label,
+                    profile_name,
+                )));
+            } else if is_identity {
+                self.banner = Some(BannerMessage::success(t.reset_persisted_ok(&live_label)));
+            } else {
                 self.banner = Some(BannerMessage::success(t.apply_single_ok(
                     &live_label,
                     saved_idx,
                     &saved_label,
                 )));
             }
-            Err(err) => {
-                mapping.last_status = Some(Err(err.clone()));
-                self.banner = Some(BannerMessage::error(t.apply_single_err(&live_label, &err)));
-            }
         }
-
-        self.live_monitors = win32_gamma::enumerate_monitors_in(self.language);
-        self.sync_mappings_with_live_monitors();
     }
 
     fn apply_selected_mappings(&mut self) {
@@ -326,15 +398,17 @@ impl GammaKeeperApp {
                 continue;
             };
 
-            match win32_gamma::apply_monitor_gamma_in(
-                &live.gdi_device_name,
+            match win32_gamma::apply_and_persist_monitor_gamma_in(
+                live,
                 &saved.ramp,
                 self.language,
             ) {
                 Ok(()) => {
-                    mapping.last_status = Some(Ok(
+                    mapping.last_status = Some(Ok(if saved.ramp.is_identity() {
                         t.row_applied_status(saved_idx, &saved.display_label_in(self.language))
-                    ));
+                    } else {
+                        t.status_persisted_icc_short.to_owned()
+                    }));
                     ok_count += 1;
                 }
                 Err(err) => {
@@ -348,7 +422,7 @@ impl GammaKeeperApp {
         self.sync_mappings_with_live_monitors();
 
         if ok_count > 0 && fail_count == 0 {
-            self.banner = Some(BannerMessage::success(t.batch_apply_all_ok(ok_count)));
+            self.banner = Some(BannerMessage::success(t.batch_apply_persisted_ok(ok_count)));
         } else if ok_count > 0 && fail_count > 0 {
             self.banner = Some(BannerMessage::warning(
                 t.batch_apply_partial(ok_count, fail_count),
@@ -379,7 +453,7 @@ impl GammaKeeperApp {
                 Frame::new()
                     .fill(self.theme.card)
                     .stroke(Stroke::new(1.0, self.theme.stroke))
-                    .inner_margin(Margin::symmetric(20, 14)),
+                    .inner_margin(Margin::symmetric(20, 12)),
             )
             .show(ui, |ui| {
                 let single_row = ui.available_width() >= 960.0;
@@ -520,7 +594,8 @@ impl GammaKeeperApp {
         });
         ui.add_space(10.0);
 
-        let mut reset_request: Option<(String, String)> = None;
+        let mut reset_request: Option<LiveMonitor> = None;
+        let mut clear_wcs_request: Option<(String, String)> = None;
 
         let scroll_out = ScrollArea::vertical()
             .id_salt("live_monitors_scroll")
@@ -546,6 +621,7 @@ impl GammaKeeperApp {
 
                 for monitor in &self.live_monitors {
                     let display_label = monitor.display_label_in(self.language);
+                    let is_gk_icc = monitor.is_persistent_gamma_keeper_icc();
                     fluent_card(ui, &self.theme, |ui| {
                         ui.horizontal_wrapped(|ui| {
                             ui.label(
@@ -559,6 +635,25 @@ impl GammaKeeperApp {
                             }
                             if monitor.hdr_enabled {
                                 status_badge(ui, t.badge_hdr_on, BadgeTone::Warning, &self.theme);
+                            }
+                            if let Some(prof) = &monitor.wcs_calibration_profile {
+                                if is_gk_icc {
+                                    status_badge_response(
+                                        ui,
+                                        t.badge_persistent_icc,
+                                        BadgeTone::Success,
+                                        &self.theme,
+                                    )
+                                    .on_hover_text(t.persistent_icc_tooltip(prof));
+                                } else {
+                                    status_badge_response(
+                                        ui,
+                                        t.badge_wcs_calibration,
+                                        BadgeTone::Warning,
+                                        &self.theme,
+                                    )
+                                    .on_hover_text(t.wcs_calibration_tooltip(prof));
+                                }
                             }
                         });
 
@@ -623,10 +718,25 @@ impl GammaKeeperApp {
                             if secondary_button(ui, t.btn_reset_default, true, &self.theme)
                                 .clicked()
                             {
-                                reset_request = Some((
-                                    monitor.gdi_device_name.clone(),
-                                    display_label,
-                                ));
+                                reset_request = Some(monitor.clone());
+                            }
+                            if let Some(prof) = &monitor.wcs_calibration_profile
+                                && !is_gk_icc
+                            {
+                                if secondary_button(
+                                    ui,
+                                    t.btn_clear_wcs_calibration,
+                                    true,
+                                    &self.theme,
+                                )
+                                .on_hover_text(t.wcs_calibration_tooltip(prof))
+                                .clicked()
+                                {
+                                    clear_wcs_request = Some((
+                                        monitor.gdi_device_name.clone(),
+                                        display_label,
+                                    ));
+                                }
                             }
                         });
                     });
@@ -634,8 +744,10 @@ impl GammaKeeperApp {
                 }
             });
 
-        if let Some((gdi_name, display_name)) = reset_request {
-            self.reset_single_monitor(&gdi_name, &display_name);
+        if let Some(monitor) = reset_request {
+            self.reset_single_monitor(&monitor);
+        } else if let Some((gdi_name, display_name)) = clear_wcs_request {
+            self.clear_monitor_wcs_calibration(&gdi_name, &display_name);
         }
 
         scroll_out.content_size.y
@@ -1111,7 +1223,39 @@ impl eframe::App for GammaKeeperApp {
                     if status_banner(ui, &banner, self.text(), &self.theme) {
                         self.banner = None;
                     }
-                    ui.add_space(12.0);
+                    ui.add_space(10.0);
+                }
+
+                if !self.wcs_cal_mgmt_warning_dismissed && !self.wcs_cal_mgmt_enabled {
+                    let cal_mgmt_banner =
+                        BannerMessage::warning(self.text().wcs_cal_mgmt_disabled_banner);
+                    let (dismissed, enable_clicked) = action_status_banner(
+                        ui,
+                        &cal_mgmt_banner,
+                        Some(self.text().btn_enable_wcs_cal_mgmt),
+                        self.text(),
+                        &self.theme,
+                    );
+                    if dismissed {
+                        self.wcs_cal_mgmt_warning_dismissed = true;
+                    }
+                    if enable_clicked {
+                        self.enable_wcs_calibration_management();
+                    }
+                    ui.add_space(10.0);
+                }
+
+                let has_wcs_conflict = self
+                    .live_monitors
+                    .iter()
+                    .any(|m| m.wcs_calibration_profile.is_some() && !m.is_persistent_gamma_keeper_icc());
+                if !self.wcs_warning_dismissed && has_wcs_conflict {
+                    let wcs_banner =
+                        BannerMessage::warning(self.text().wcs_calibration_conflict_banner);
+                    if status_banner(ui, &wcs_banner, self.text(), &self.theme) {
+                        self.wcs_warning_dismissed = true;
+                    }
+                    ui.add_space(10.0);
                 }
 
                 let total_width = ui.available_width();
@@ -1376,6 +1520,8 @@ mod tests {
                 resolution: [2560, 1440],
                 is_primary: true,
                 hdr_enabled: false,
+                wcs_calibration_profile: None,
+                wcs_per_user: false,
                 current_ramp: Some(GammaRamp::identity()),
                 read_error: None,
             },
@@ -1393,6 +1539,8 @@ mod tests {
                 resolution: [1920, 1080],
                 is_primary: false,
                 hdr_enabled: false,
+                wcs_calibration_profile: None,
+                wcs_per_user: false,
                 current_ramp: Some(GammaRamp::identity()),
                 read_error: None,
             },
@@ -1406,6 +1554,9 @@ mod tests {
             theme: FluentTheme::from_mode(ThemeMode::Dark),
             settings: AppSettings::default(),
             language: Language::Ko,
+            wcs_cal_mgmt_enabled: true,
+            wcs_cal_mgmt_warning_dismissed: false,
+            wcs_warning_dismissed: false,
             live_monitors,
             profile_note_input: String::new(),
             loaded_profile: Some(profile),
@@ -1461,6 +1612,96 @@ mod tests {
         assert!(
             right_summary_max_x <= right_panel_right + 2.0,
             "right pane overflowed: max_x={right_summary_max_x} > panel_right={right_panel_right}"
+        );
+    }
+
+    #[test]
+    fn wcs_calibration_and_persistent_icc_badges_render_compactly() {
+        let live_monitors = vec![
+            LiveMonitor {
+                gdi_device_name: r"\\.\DISPLAY1".to_owned(),
+                friendly_name: "AORUS FI27Q-X".to_owned(),
+                monitor_device_path: r"\\?\DISPLAY#GBT270E#5&fa7c712&13&UID4353#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}".to_owned(),
+                pnp_id: "GBT270E".to_owned(),
+                edid_serial: Some("20490B002169".to_owned()),
+                edid_hash: Some("d7fd492e".repeat(8)),
+                connector_label: "DisplayPort #0".to_owned(),
+                output_technology: Some(10),
+                connector_instance: Some(0),
+                desktop_origin: [0, 0],
+                resolution: [2560, 1440],
+                is_primary: true,
+                hdr_enabled: false,
+                wcs_calibration_profile: Some("CalibratedDisplayProfile-4.icc".to_owned()),
+                wcs_per_user: true,
+                current_ramp: Some(GammaRamp::identity()),
+                read_error: None,
+            },
+            LiveMonitor {
+                gdi_device_name: r"\\.\DISPLAY2".to_owned(),
+                friendly_name: "M2352D".to_owned(),
+                monitor_device_path: r"\\?\DISPLAY#GSM58DE#5&fa7c712&13&UID4352#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}".to_owned(),
+                pnp_id: "GSM58DE".to_owned(),
+                edid_serial: None,
+                edid_hash: Some("9c63b853".repeat(8)),
+                connector_label: "HDMI #0".to_owned(),
+                output_technology: Some(5),
+                connector_instance: Some(0),
+                desktop_origin: [2560, 360],
+                resolution: [1920, 1080],
+                is_primary: false,
+                hdr_enabled: false,
+                wcs_calibration_profile: Some("GammaKeeper_GSM58DE_a1b2c3d4.icc".to_owned()),
+                wcs_per_user: true,
+                current_ramp: Some(GammaRamp::identity()),
+                read_error: None,
+            },
+        ];
+
+        assert!(!live_monitors[0].is_persistent_gamma_keeper_icc());
+        assert!(live_monitors[1].is_persistent_gamma_keeper_icc());
+
+        let mut app = GammaKeeperApp {
+            theme: FluentTheme::from_mode(ThemeMode::Light),
+            settings: AppSettings::default(),
+            language: Language::En,
+            wcs_cal_mgmt_enabled: false,
+            wcs_cal_mgmt_warning_dismissed: false,
+            wcs_warning_dismissed: false,
+            live_monitors,
+            profile_note_input: String::new(),
+            loaded_profile: None,
+            loaded_profile_path: None,
+            mappings: Vec::new(),
+            manual_selected: Vec::new(),
+            banner: None,
+        };
+
+        let ctx = Context::default();
+        let raw_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1040.0, 700.0),
+            )),
+            ..Default::default()
+        };
+
+        let mut left_content_h = 0.0_f32;
+        let mut output = ctx.run_ui(raw_input, |ui| {
+            app.render_header(ui);
+            ui.allocate_ui_with_layout(
+                egui::vec2(420.0, 600.0),
+                Layout::top_down(Align::Min),
+                |ui| {
+                    left_content_h = app.render_left_pane(ui);
+                },
+            );
+        });
+        output.textures_delta.clear();
+
+        assert!(
+            left_content_h > 200.0 && left_content_h < 540.0,
+            "unexpected dual WCS/persistent monitor cards height: {left_content_h}"
         );
     }
 }

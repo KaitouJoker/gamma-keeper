@@ -97,6 +97,17 @@ pub struct Text {
     pub curve_tooltip_comparison: &'static str,
     pub curve_tooltip_single: &'static str,
 
+    // Native Windows ICC persistence & Calibration conflict UI
+    pub badge_persistent_icc: &'static str,
+    pub status_persisted_icc_short: &'static str,
+    pub badge_wcs_calibration: &'static str,
+    pub btn_clear_wcs_calibration: &'static str,
+    pub btn_clear_wcs_calibration_full: &'static str,
+    pub wcs_calibration_conflict_banner: &'static str,
+    pub wcs_cal_mgmt_disabled_banner: &'static str,
+    pub btn_enable_wcs_cal_mgmt: &'static str,
+    pub wcs_cal_mgmt_enabled_banner: &'static str,
+
     // Backend static messages
     pub unknown_display: &'static str,
     pub no_saveable_monitors: &'static str,
@@ -186,6 +197,16 @@ const KO_TEXT: Text = Text {
     curve_tooltip_comparison: "실선: 적용할 프로필 감마 / 점선: 현재 모니터 감마 / 대각선: 기본(1.0)",
     curve_tooltip_single: "RGB 256단계 LUT 감마 곡선 (대각선: 기본 1.0 선형)",
 
+    badge_persistent_icc: "영구 ICC 프로필 적용됨",
+    status_persisted_icc_short: "영구 프로필 저장·적용 완료",
+    badge_wcs_calibration: "Windows 색 교정 활성",
+    btn_clear_wcs_calibration: "Windows 교정 해제",
+    btn_clear_wcs_calibration_full: "Windows 색 교정 해제",
+    wcs_calibration_conflict_banner: "Windows 디스플레이 색 교정(DCCW)이 활성화되어 있어 재부팅이나 잠금 해제 시 감마 설정이 덮어씌워질 수 있습니다. 'Windows 교정 해제'를 누르거나 Gamma Keeper로 프로필을 적용하세요.",
+    wcs_cal_mgmt_disabled_banner: "이 PC에서 Windows 디스플레이 색 교정 관리(Calibration Loader)가 꺼져 있습니다. 시작 프로그램 없이 재부팅·잠금 해제 후에도 감마가 유지되려면 이 설정을 켜야 합니다.",
+    btn_enable_wcs_cal_mgmt: "Windows 색 교정 관리 켜기 (관리자)",
+    wcs_cal_mgmt_enabled_banner: "Windows 디스플레이 색 교정 관리를 켰습니다. 이제 적용한 감마가 재부팅 후에도 Windows에서 자동 유지됩니다.",
+
     unknown_display: "알 수 없는 디스플레이",
     no_saveable_monitors: "저장할 수 있는 모니터 감마 램프가 없습니다. 모니터 연결 상태나 HDR 설정을 확인해 주세요.",
     empty_profile_monitors: "프로필에 저장된 모니터 정보가 없습니다.",
@@ -273,6 +294,16 @@ const EN_TEXT: Text = Text {
     curve_no_lut: "No LUT",
     curve_tooltip_comparison: "Solid: Target profile gamma / Dashed: Current monitor gamma / Diagonal: Default (1.0)",
     curve_tooltip_single: "RGB 256-step LUT gamma curve (Diagonal: Default 1.0 linear)",
+
+    badge_persistent_icc: "Persistent ICC Active",
+    status_persisted_icc_short: "Applied & persisted to Windows ICC",
+    badge_wcs_calibration: "Windows Calibration Active",
+    btn_clear_wcs_calibration: "Clear Windows Calib.",
+    btn_clear_wcs_calibration_full: "Clear Windows Calibration",
+    wcs_calibration_conflict_banner: "Windows Display Calibration (DCCW) is active and may overwrite gamma on reboot or unlock. Click 'Clear Windows Calib.' or apply a profile with Gamma Keeper.",
+    wcs_cal_mgmt_disabled_banner: "Windows Display Calibration management is turned off on this PC. Enable it so Windows automatically restores your ICC vcgt gamma after reboots and unlocks.",
+    btn_enable_wcs_cal_mgmt: "Enable Calibration Management (Admin)",
+    wcs_cal_mgmt_enabled_banner: "Enabled Windows Display Calibration management. Applied gamma profiles will now persist natively across reboots.",
 
     unknown_display: "Unknown Display",
     no_saveable_monitors: "No readable monitor gamma ramps available to save. Check monitor connections or HDR settings.",
@@ -663,6 +694,177 @@ impl Text {
             ),
         }
     }
+
+    pub fn persistent_icc_tooltip(&self, profile_name: &str) -> String {
+        match self.lang {
+            Language::Ko => format!(
+                "활성 Gamma Keeper ICC 프로필: {profile_name}\nWindows 색상 관리(WCS)에 등록되어 시작 프로그램 없이도 재부팅·잠금 해제 후 감마가 자동 유지됩니다."
+            ),
+            Language::En => format!(
+                "Active Gamma Keeper ICC profile: {profile_name}\nRegistered in Windows Color System (WCS) so your calibration persists across reboots and unlocks with no startup app."
+            ),
+        }
+    }
+
+    pub fn apply_persisted_icc_ok(
+        &self,
+        live_label: &str,
+        saved_idx: usize,
+        saved_label: &str,
+        profile_name: &str,
+    ) -> String {
+        match self.lang {
+            Language::Ko => format!(
+                "{live_label}에 [{saved_idx}] {saved_label} 감마를 적용하고 영구 ICC 프로필({profile_name})로 저장했습니다."
+            ),
+            Language::En => format!(
+                "Applied [{saved_idx}] {saved_label} gamma to {live_label} & persisted to Windows ICC ({profile_name})."
+            ),
+        }
+    }
+
+    pub fn batch_apply_persisted_ok(&self, ok_count: usize) -> String {
+        match self.lang {
+            Language::Ko => format!(
+                "선택한 모니터 {ok_count}대에 감마를 적용하고 Windows 영구 ICC 프로필로 저장했습니다."
+            ),
+            Language::En => format!(
+                "Applied & persisted Windows ICC gamma profiles for all {ok_count} selected monitor(s)."
+            ),
+        }
+    }
+
+    pub fn reset_persisted_ok(&self, display_name: &str) -> String {
+        match self.lang {
+            Language::Ko => format!(
+                "{display_name} 감마를 기본값(1.0)으로 복원하고 Windows 기본 sRGB 프로필로 전환했습니다."
+            ),
+            Language::En => format!(
+                "Reset {display_name} gamma to default (1.0) and switched Windows profile to sRGB."
+            ),
+        }
+    }
+
+    pub fn wcs_calibration_tooltip(&self, profile_name: &str) -> String {
+        match self.lang {
+            Language::Ko => format!(
+                "활성 Windows ICC 프로필: {profile_name}\nWindows Calibration Loader가 재부팅·잠금 해제 시 이 프로필의 감마를 다시 적용해 설정을 되돌릴 수 있습니다."
+            ),
+            Language::En => format!(
+                "Active Windows ICC profile: {profile_name}\nWindows Calibration Loader may reapply this profile on reboot or unlock and overwrite your gamma."
+            ),
+        }
+    }
+
+    pub fn wcs_clear_ok(&self, display_label: &str, profile_name: &str) -> String {
+        match self.lang {
+            Language::Ko => format!(
+                "{display_label}의 사용자별 Windows 색 교정({profile_name})을 해제했습니다."
+            ),
+            Language::En => format!(
+                "Cleared per-user Windows calibration ({profile_name}) for {display_label}."
+            ),
+        }
+    }
+
+    pub fn wcs_clear_err(&self, display_label: &str, err: &str) -> String {
+        match self.lang {
+            Language::Ko => format!("{display_label} Windows 색 교정 해제 실패: {err}"),
+            Language::En => format!("Failed to clear Windows calibration for {display_label}: {err}"),
+        }
+    }
+
+    pub fn wcs_device_not_found(&self, gdi: &str) -> String {
+        match self.lang {
+            Language::Ko => format!("모니터({gdi})의 Windows 색상 관리 장치 ID를 찾을 수 없습니다."),
+            Language::En => format!("Could not resolve Windows WCS device ID for monitor ({gdi})."),
+        }
+    }
+
+    pub fn wcs_set_per_user_failed(&self, gdi: &str, err_code: u32) -> String {
+        match self.lang {
+            Language::Ko => format!(
+                "모니터({gdi})에 사용자별 색상 프로필 사용을 설정하지 못했습니다 (Win32 오류 {err_code})."
+            ),
+            Language::En => format!(
+                "Failed to enable per-user color profiles for monitor ({gdi}) (Win32 error {err_code})."
+            ),
+        }
+    }
+
+    pub fn wcs_clear_profile_failed(&self, gdi: &str, err_code: u32) -> String {
+        match self.lang {
+            Language::Ko => format!(
+                "모니터({gdi})의 사용자별 기본 ICC 프로필을 기본 sRGB로 전환하지 못했습니다 (Win32 오류 {err_code})."
+            ),
+            Language::En => format!(
+                "Failed to switch per-user default ICC profile to sRGB for monitor ({gdi}) (Win32 error {err_code})."
+            ),
+        }
+    }
+
+    pub fn wcs_icc_write_failed(&self, gdi: &str, err: &str) -> String {
+        match self.lang {
+            Language::Ko => format!(
+                "모니터({gdi}) 화면 감마는 적용되었으나 임시 ICC 프로필 파일 생성에 실패했습니다: {err}"
+            ),
+            Language::En => format!(
+                "Display gamma applied to ({gdi}), but failed to write temporary ICC profile: {err}"
+            ),
+        }
+    }
+
+    pub fn wcs_icc_install_failed(&self, gdi: &str, err_code: u32) -> String {
+        match self.lang {
+            Language::Ko => format!(
+                "모니터({gdi}) 화면 감마는 적용되었으나 Windows ICC 프로필 설치에 실패했습니다 (Win32 오류 {err_code})."
+            ),
+            Language::En => format!(
+                "Display gamma applied to ({gdi}), but InstallColorProfileW failed (Win32 error {err_code})."
+            ),
+        }
+    }
+
+    pub fn wcs_icc_associate_failed(&self, gdi: &str, err_code: u32) -> String {
+        match self.lang {
+            Language::Ko => format!(
+                "모니터({gdi}) 화면 감마는 적용되었으나 ICC 프로필 장치 연결에 실패했습니다 (Win32 오류 {err_code})."
+            ),
+            Language::En => format!(
+                "Display gamma applied to ({gdi}), but WcsAssociateColorProfileWithDevice failed (Win32 error {err_code})."
+            ),
+        }
+    }
+
+    pub fn wcs_icc_set_default_failed(&self, gdi: &str, err_code: u32) -> String {
+        match self.lang {
+            Language::Ko => format!(
+                "모니터({gdi}) 화면 감마는 적용되었으나 기본 ICC 프로필 설정에 실패했습니다 (Win32 오류 {err_code})."
+            ),
+            Language::En => format!(
+                "Display gamma applied to ({gdi}), but WcsSetDefaultColorProfile failed (Win32 error {err_code})."
+            ),
+        }
+    }
+
+    pub fn wcs_enable_cal_mgmt_access_denied(&self) -> String {
+        match self.lang {
+            Language::Ko => {
+                "Windows 색 교정 관리를 켜려면 관리자 권한(UAC)이 필요합니다.".to_string()
+            }
+            Language::En => {
+                "Administrator privileges (UAC) are required to enable Windows Calibration management."
+                    .to_string()
+            }
+        }
+    }
+
+    pub fn wcs_enable_cal_mgmt_failed(&self, err: &str) -> String {
+        match self.lang {
+            Language::Ko => format!("Windows 색 교정 관리를 켜지 못했습니다: {err}"),
+            Language::En => format!("Failed to enable Windows Calibration management: {err}"),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -683,6 +885,11 @@ mod tests {
         assert_ne!(ko.empty_restore_title, en.empty_restore_title);
         assert_ne!(ko.curve_no_lut, en.curve_no_lut);
         assert_ne!(ko.unknown_display, en.unknown_display);
+        assert_ne!(ko.badge_persistent_icc, en.badge_persistent_icc);
+        assert_ne!(ko.status_persisted_icc_short, en.status_persisted_icc_short);
+        assert_ne!(ko.badge_wcs_calibration, en.badge_wcs_calibration);
+        assert_ne!(ko.btn_clear_wcs_calibration, en.btn_clear_wcs_calibration);
+        assert_ne!(ko.btn_enable_wcs_cal_mgmt, en.btn_enable_wcs_cal_mgmt);
     }
 
     #[test]
@@ -715,6 +922,24 @@ mod tests {
                     r"\\?\DISPLAY#GBT270E#1"
                 )
                 .is_empty());
+            assert!(!t.persistent_icc_tooltip("GammaKeeper_GBT270E_a1b2c3d4.icc").is_empty());
+            assert!(!t
+                .apply_persisted_icc_ok("AORUS", 0, "AORUS", "GammaKeeper_GBT270E_a1b2c3d4.icc")
+                .is_empty());
+            assert!(!t.batch_apply_persisted_ok(2).is_empty());
+            assert!(!t.reset_persisted_ok("AORUS").is_empty());
+            assert!(!t.wcs_calibration_tooltip("CalibratedDisplayProfile-4.icc").is_empty());
+            assert!(!t.wcs_clear_ok("AORUS", "CalibratedDisplayProfile-4.icc").is_empty());
+            assert!(!t.wcs_clear_err("AORUS", "err").is_empty());
+            assert!(!t.wcs_device_not_found(r"\\.\DISPLAY1").is_empty());
+            assert!(!t.wcs_set_per_user_failed(r"\\.\DISPLAY1", 5).is_empty());
+            assert!(!t.wcs_clear_profile_failed(r"\\.\DISPLAY1", 5).is_empty());
+            assert!(!t.wcs_icc_write_failed(r"\\.\DISPLAY1", "io").is_empty());
+            assert!(!t.wcs_icc_install_failed(r"\\.\DISPLAY1", 5).is_empty());
+            assert!(!t.wcs_icc_associate_failed(r"\\.\DISPLAY1", 5).is_empty());
+            assert!(!t.wcs_icc_set_default_failed(r"\\.\DISPLAY1", 5).is_empty());
+            assert!(!t.wcs_enable_cal_mgmt_access_denied().is_empty());
+            assert!(!t.wcs_enable_cal_mgmt_failed("denied").is_empty());
         }
     }
 }

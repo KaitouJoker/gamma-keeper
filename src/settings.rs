@@ -236,7 +236,7 @@ mod tests {
     }
 
     #[test]
-    fn settings_json_is_backward_compatible_with_partial_fields() {
+    fn settings_json_is_backward_compatible_with_partial_and_legacy_fields() {
         let empty: AppSettings = serde_json::from_str("{}").expect("empty object should parse");
         assert_eq!(empty, AppSettings::default());
 
@@ -249,6 +249,12 @@ mod tests {
             serde_json::from_str(r#"{"language": "ko"}"#).expect("language field should parse");
         assert_eq!(lang_only.language, Some(Language::Ko));
         assert_eq!(lang_only.dark_mode, None);
+
+        let legacy_startup: AppSettings =
+            serde_json::from_str(r#"{"language": "ko", "dark_mode": true, "apply_on_startup": true}"#)
+                .expect("legacy apply_on_startup field should be ignored safely");
+        assert_eq!(legacy_startup.language, Some(Language::Ko));
+        assert_eq!(legacy_startup.dark_mode, Some(true));
     }
 
     #[test]

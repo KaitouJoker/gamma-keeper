@@ -28,6 +28,16 @@ It is designed for workflows where Windows Display Color Calibration (`dccw.exe`
 - **Portable JSON Profiles & Selective Per-Monitor Restore**
   - Saves all readable monitors into a single human-readable JSON file (`format_version: 1`) with an RFC 3339 timestamp and optional user note.
   - Restores either all checked monitors in batch or an individual monitor on demand—even remapping a saved profile onto a different connected monitor.
+- **Native Windows ICC (`vcgt`) Reboot & Unlock Persistence (Zero Startup Apps)**
+  - Applying a gamma profile (single or batch) immediately applies the GDI LUT via `SetDeviceGammaRamp` (with read-back verification) **and** generates a standard big-endian ICC v2.4 monitor profile (`src/icc.rs`, `GammaKeeper_<id>_<hash8>.icc`) containing the exact 256×3 16-bit `vcgt` table (without an `MS00` tag so `mscms.dll` / Windows `Calibration Loader` applies `vcgt` natively).
+  - Without requiring Administrator UAC, background services, or `HKCU\...\Run` startup entries—and with **zero logon delay**—Gamma Keeper enables per-user WCS management (`WcsSetUsePerUserProfiles(..., true)`), installs the profile (`InstallColorProfileW`), associates it (`WcsAssociateColorProfileWithDevice`), and activates it in `CURRENT_USER` scope (`WcsSetDefaultColorProfile`), while cleaning up older `GammaKeeper_*.icc` / `CalibratedDisplayProfile*` associations.
+  - Clicking **Reset to Default (1.0)** restores the linear `1.0` GDI LUT and switches the monitor's per-user WCS default back to `sRGB Color Space Profile.icm` (`reset_and_persist_monitor_gamma_in`) so reboots and unlocks stay linear `1.0`.
+  - Automatically checks `WcsGetCalibrationManagementState`: if Windows Display Calibration management is disabled on the PC, a top dismissible warning banner offers a 1-click button (`--enable-wcs-calibration` via UAC `runas` when needed) to enable it.
+  - Any leftover legacy `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\GammaKeeper` entry from older versions is removed silently on launch (and if Windows invokes `--apply-startup`, it cleans the legacy entry and exits immediately with no GUI window).
+- **Windows Display Calibration (`CalibratedDisplayProfile-*`) Conflict Detection & 1-Click Clearing**
+  - Queries Windows Color System (`WcsGetCalibrationManagementState`, `WcsGetUsePerUserProfiles`, `WcsGetDefaultColorProfile`) per monitor (`MONITOR\...`) to detect whether the active per-user/system ICC profile is a Gamma Keeper persistent profile (`GammaKeeper_*.icc`, shown as a **Persistent ICC Active** badge with filename tooltip) or an external calibration profile such as `CalibratedDisplayProfile-4.icc` (from `dccw.exe` / `Calibration Loader`).
+  - When a non-Gamma-Keeper calibration profile like `CalibratedDisplayProfile-*` is active, Gamma Keeper shows a **Windows Calibration Active** warning badge, a dismissible conflict warning banner, and a 1-click **Clear Windows Calib.** button on affected monitor cards.
+  - Clearing switches the monitor to per-user WCS management (`WcsSetUsePerUserProfiles`), disassociates `CalibratedDisplayProfile*` in `CURRENT_USER` scope, and overrides the per-user default with `sRGB Color Space Profile.icm` **without requiring Administrator UAC**.
 - **Live RGB Gamma Curve Visualization**
   - Draws the 256-step R/G/B LUT curves against a 1.0 linear reference line, estimates per-channel midtone gamma (`R γ / G γ / B γ`), and previews saved vs. current curves (solid target curve overlaid on dashed current curve).
 - **Fluent 2 GUI & Automatic Bilingual Support (English / Korean)**
@@ -86,7 +96,8 @@ cargo run --release
    - Default save folder: `%USERPROFILE%\Documents\GammaKeeper\`
    - Default filename format: `gamma-profile-YYYYMMDD-HHMMSS.json`
 2. **Load Profile:** After reinstalling graphics drivers or changing monitor connections, click **Load Profile...** and select your saved `.json` file. Gamma Keeper automatically matches monitors across 6 priority tiers: EDID Serial, Hardware ID, EDID Fingerprint, GPU Connector Port, Model Name, and Display Slot.
-3. **Inspect & Restore:** Review the overlaid RGB gamma curves, adjust per-monitor checkboxes or dropdown mappings if desired, and click **Apply to This Monitor** (single) or **Apply Gamma to Selected** (batch).
+3. **Inspect & Restore (With Native ICC Persistence):** Review the overlaid RGB gamma curves, adjust per-monitor checkboxes or dropdown mappings if desired, and click **Apply to This Monitor** (single) or **Apply Gamma to Selected** (batch). Gamma Keeper applies the LUT immediately and installs/activates a per-user `GammaKeeper_*.icc` (`vcgt`) profile in Windows Color System so it persists across reboots and unlocks with no startup app.
+4. **Reset or Clear Old Windows Calibration:** Click **Reset to Default (1.0)** on any monitor card to restore a linear `1.0` ramp and switch Windows back to `sRGB Color Space Profile.icm`. If a monitor card shows **Windows Calibration Active** (`CalibratedDisplayProfile-*.icc`), you can click **Clear Windows Calib.** to override it per-user without UAC. If a top banner indicates Windows Calibration Management is disabled on your PC, click **Enable Calibration Management (Admin)** once so Windows loads ICC `vcgt` curves on sign-in.
 
 ---
 
@@ -129,12 +140,14 @@ User preferences (selected UI language and Light/Dark theme mode) are stored in:
 %APPDATA%\gamma-keeper\config\settings.json
 ```
 
+Persistent per-monitor `vcgt` ICC profiles (`GammaKeeper_*.icc`) are installed into the Windows Color directory (`%SystemRoot%\System32\spool\drivers\color\`) and associated per-user via Windows Color System (`CURRENT_USER` scope).
+
 ---
 
 ## Windows Limitations & Caveats
 
 - **HDR Mode (`advancedColorEnabled`):** When Windows HDR is active on a monitor, Windows and display drivers generally block or ignore GDI `GetDeviceGammaRamp` / `SetDeviceGammaRamp`. Gamma Keeper detects HDR via `DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO` and displays an **HDR On** warning badge. Turn off HDR before backing up or restoring GDI gamma LUTs.
-- **Volatile GPU LUT State:** `SetDeviceGammaRamp` applies the 256×3 LUT immediately to the display adapter's active gamma ramp, but GDI LUT state is volatile in Windows—reboots, sleep/wake cycles, UAC prompts, display mode changes, Windows Night Light, or exclusive fullscreen games may reset it unless re-applied.
+- **Volatile Raw GDI LUT vs. Native ICC `vcgt` & Calibration Loader:** Raw `SetDeviceGammaRamp` calls alone are volatile across reboots, sleep/wake cycles, UAC prompts, or unlocks, and an older `dccw.exe` profile (`CalibratedDisplayProfile-*.icc`) will overwrite your ramp when Windows `Calibration Loader` runs. Gamma Keeper eliminates this by installing and activating a native `GammaKeeper_*.icc` (`vcgt`) profile in per-user WCS—so Windows itself maintains your curve across reboots and unlocks with zero startup apps. (Note: exclusive fullscreen games or Windows Night Light may still temporarily override adapter LUTs while active; Windows Calibration Management must also be enabled on the PC for `vcgt` loading at logon.)
 - **OS Safety Validation:** Windows rejects flat, non-monotonic, or extreme gamma curves in `SetDeviceGammaRamp`. Gamma Keeper verifies the resulting LUT via read-back and reports any silent rejection.
 
 ---
@@ -151,21 +164,23 @@ User preferences (selected UI language and Light/Dark theme mode) are stored in:
 ├── Release/
 │   ├── Release v1.0.0.md
 │   ├── Release v1.1.0.md
-│   └── Release v1.2.0.md
+│   ├── Release v1.2.0.md
+│   └── Release v1.3.0.md
 ├── assets/
 │   ├── gamma-keeper.ico  # Multi-resolution Fluent 2 Windows application icon
 │   └── icon_64.rgba      # Raw 64x64 RGBA8888 icon for eframe window/taskbar
 ├── build.rs              # Embeds Windows PE icon resource into the executable
 └── src/
-    ├── main.rs         # Win32 subsystem entry point & eframe window setup
+    ├── main.rs         # Win32 subsystem entry point, --enable-wcs-calibration & legacy cleanup
     ├── lib.rs          # Library module exports
-    ├── app.rs          # Main two-pane Fluent 2 GUI & restore workflow
-    ├── ui_widgets.rs   # Cards, badges, banners, and 256-step RGB curve renderer
+    ├── app.rs          # Main two-pane Fluent 2 GUI, persistent ICC status & WCS banners
+    ├── ui_widgets.rs   # Cards, badges, action banners & 256-step RGB curve renderer
     ├── theme.rs        # Fluent 2 Light/Dark palettes & Windows font loading
     ├── settings.rs     # Windows UI language detection & JSON settings persistence
+    ├── icc.rs          # Big-endian ICC v2.4 monitor profile & vcgt 256x3 LUT generator
     ├── i18n.rs         # Korean / English localization strings
     ├── types.rs        # GammaRamp, LiveMonitor, SavedMonitor, GammaProfile & EDID parsing
-    ├── win32_gamma.rs  # DisplayConfig/GDI/Registry EDID enumeration, gamma read/write & verify
+    ├── win32_gamma.rs  # DisplayConfig/GDI/Registry EDID, WCS ICC persistence & gamma read/write
     └── profile_io.rs   # JSON profile validation, file I/O & 6-pass monitor matching
 ```
 

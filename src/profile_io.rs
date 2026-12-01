@@ -27,21 +27,7 @@ pub fn build_profile_in(
     for mon in monitors {
         if let Some(ref ramp) = mon.current_ramp {
             ramp.validate_in(lang)?;
-            saved_monitors.push(SavedMonitor {
-                friendly_name: mon.friendly_name.clone(),
-                monitor_device_path: mon.monitor_device_path.clone(),
-                gdi_device_name: mon.gdi_device_name.clone(),
-                pnp_id: mon.pnp_id.clone(),
-                edid_serial: mon.edid_serial.clone(),
-                edid_hash: mon.edid_hash.clone(),
-                connector_label: mon.connector_label.clone(),
-                output_technology: mon.output_technology,
-                connector_instance: mon.connector_instance,
-                desktop_origin: mon.desktop_origin,
-                resolution: mon.resolution,
-                is_primary: mon.is_primary,
-                ramp: ramp.clone(),
-            });
+            saved_monitors.push(SavedMonitor::from_live(mon, ramp.clone()));
         }
     }
 
@@ -433,6 +419,8 @@ mod tests {
             resolution: [1920, 1080],
             is_primary: gdi.ends_with('1'),
             hdr_enabled: false,
+            wcs_calibration_profile: None,
+            wcs_per_user: false,
             current_ramp: if with_ramp {
                 Some(GammaRamp::identity())
             } else {

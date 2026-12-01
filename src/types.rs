@@ -270,7 +270,7 @@ fn parse_edid_numeric_serial(edid: &[u8]) -> Option<String> {
 }
 
 /// Computes a lowercase SHA-256 hex digest with zero external crate dependencies.
-fn sha256_hex(data: &[u8]) -> String {
+pub(crate) fn sha256_hex(data: &[u8]) -> String {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
         0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
@@ -379,6 +379,10 @@ pub struct LiveMonitor {
     pub resolution: [u32; 2],
     pub is_primary: bool,
     pub hdr_enabled: bool,
+    #[serde(default)]
+    pub wcs_calibration_profile: Option<String>,
+    #[serde(default)]
+    pub wcs_per_user: bool,
     pub current_ramp: Option<GammaRamp>,
     pub read_error: Option<String>,
 }
@@ -397,6 +401,13 @@ impl LiveMonitor {
     /// Concise hardware identifier suitable for UI badges/subtitles.
     pub fn short_hardware_id(&self) -> String {
         format_short_hardware_id(&self.monitor_device_path, &self.gdi_device_name)
+    }
+
+    /// Returns `true` when Windows WCS currently uses a Gamma Keeper persistent `vcgt` ICC profile.
+    pub fn is_persistent_gamma_keeper_icc(&self) -> bool {
+        self.wcs_calibration_profile
+            .as_deref()
+            .is_some_and(crate::icc::is_gamma_keeper_profile_name)
     }
 }
 
@@ -426,6 +437,25 @@ pub struct SavedMonitor {
 }
 
 impl SavedMonitor {
+    /// Creates a `SavedMonitor` snapshot from a live monitor and its target gamma ramp.
+    pub fn from_live(mon: &LiveMonitor, ramp: GammaRamp) -> Self {
+        Self {
+            friendly_name: mon.friendly_name.clone(),
+            monitor_device_path: mon.monitor_device_path.clone(),
+            gdi_device_name: mon.gdi_device_name.clone(),
+            pnp_id: mon.pnp_id.clone(),
+            edid_serial: mon.edid_serial.clone(),
+            edid_hash: mon.edid_hash.clone(),
+            connector_label: mon.connector_label.clone(),
+            output_technology: mon.output_technology,
+            connector_instance: mon.connector_instance,
+            desktop_origin: mon.desktop_origin,
+            resolution: mon.resolution,
+            is_primary: mon.is_primary,
+            ramp,
+        }
+    }
+
     /// Human-friendly label combining model name and saved GDI slot.
     pub fn display_label(&self) -> String {
         self.display_label_in(Language::En)
@@ -570,15 +600,26 @@ mod tests {
             resolution: [2560, 1440],
             is_primary: true,
             hdr_enabled: false,
+            wcs_calibration_profile: None,
+            wcs_per_user: false,
             current_ramp: None,
             read_error: None,
         };
         assert_eq!(mon.display_label(), r"LG ULTRAGEAR (\\.\DISPLAY1)");
         assert_eq!(mon.short_hardware_id(), "GSM5B9F · UID4356");
+        assert!(!mon.is_persistent_gamma_keeper_icc());
         assert_eq!(
             parse_pnp_id_from_path(&mon.monitor_device_path),
             "GSM5B9F"
         );
+
+        let mut gk_mon = mon.clone();
+        gk_mon.wcs_calibration_profile = Some("GammaKeeper_GSM5B9F_a1b2c3d4.icc".to_string());
+        assert!(gk_mon.is_persistent_gamma_keeper_icc());
+
+        let mut dccw_mon = mon;
+        dccw_mon.wcs_calibration_profile = Some("CalibratedDisplayProfile-4.icc".to_string());
+        assert!(!dccw_mon.is_persistent_gamma_keeper_icc());
     }
 
     #[test]
@@ -605,6 +646,8 @@ mod tests {
             resolution: [0, 0],
             is_primary: false,
             hdr_enabled: false,
+            wcs_calibration_profile: None,
+            wcs_per_user: false,
             current_ramp: None,
             read_error: None,
         };
